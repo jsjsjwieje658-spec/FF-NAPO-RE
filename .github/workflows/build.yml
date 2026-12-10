@@ -63,7 +63,7 @@ jobs:
           git clone --recursive https://github.com/theos/theos.git $THEOS
           
           mkdir -p $THEOS/sdks && cd $THEOS/sdks
-          curl -fsSL -o sdk.tar.xz "https://github.com/theos/sdks/releases/download/master-146e41f/iPhoneOS16.5.sdk.tar.xz" && \
+          curl -fsSL -o sdk.tar.xz "https://github.com/theos/sdks/releases/download/master-146e41f/iPhoneOS14.5.sdk.tar.xz" && \
           tar xf sdk.tar.xz && rm sdk.tar.xz
           
           mkdir -p $THEOS/toolchain && cd $THEOS/toolchain
