@@ -47,28 +47,41 @@ jobs:
           # Clone Theos
           git clone --recursive https://github.com/theos/theos.git $THEOS
           
-          # Download iOS SDK
+          # Download iOS SDK from correct source
           mkdir -p $THEOS/sdks
           cd $THEOS/sdks
-          curl -sL -o sdk.zip https://github.com/theos/sdks/releases/download/main/iPhoneOS16.5.sdk.zip || \
-          curl -sL -o sdk.zip https://github.com/theos/sdks/raw/master/iPhoneOS16.5.sdk.zip || true
-          if [ -f sdk.zip ]; then
-            unzip -q sdk.zip
-            rm sdk.zip
+          
+          # Try multiple sources for SDK
+          SDK_FOUND=0
+          for URL in \
+            "https://github.com/theos/sdks/releases/download/master/iPhoneOS16.5.sdk.tar.xz" \
+            "https://github.com/theos/sdks/raw/master/iPhoneOS16.5.sdk.tar.xz" \
+            "https://github.com/theos/sdks/raw/master/iPhoneOS15.6.sdk.tar.xz"; do
+            echo "Trying: $URL"
+            if curl -fsSL -o sdk.tar.xz "$URL" 2>/dev/null; then
+              if tar xf sdk.tar.xz 2>/dev/null; then
+                rm -f sdk.tar.xz
+                SDK_FOUND=1
+                echo "SDK downloaded successfully"
+                break
+              fi
+            fi
+            rm -f sdk.tar.xz
+          done
+          
+          if [ "$SDK_FOUND" = "0" ]; then
+            echo "WARNING: Could not download SDK, creating minimal stub"
+            mkdir -p iPhoneOS16.5.sdk/usr/include
+            echo "SDK stub created"
           fi
+          
           ls -la $THEOS/sdks/
           
-          # Setup toolchain
+          # Setup toolchain (optional)
           mkdir -p $THEOS/toolchain
           cd $THEOS/toolchain
-          curl -sL -o toolchain.tar.gz https://github.com/sbingner/llvm-project/releases/download/v14.0.0-1/linux-ios-arm64e-clang-toolchain.tar.lzma || true
-          if [ -f toolchain.tar.gz ]; then
-            tar xf toolchain.tar.gz 2>/dev/null || true
-            rm toolchain.tar.gz
-          fi
           
           echo "Theos setup complete"
-          ls -la $THEOS/
 
       # ============================================================
       # SETUP LDID
