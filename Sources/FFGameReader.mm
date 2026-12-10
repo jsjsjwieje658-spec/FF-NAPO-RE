@@ -18,21 +18,21 @@
     
     // Read name (OriginalNickName)
     uint64_t namePtr = 0;
-    if ([FFMemory readPtr:addr + OFF_PLAYER_NAME to:&namePtr] && namePtr) {
-        self.name = [FFMemory readIL2CPPString:namePtr];
+    if ([[FFMemory shared] readPtr:addr + OFF_PLAYER_NAME to:&namePtr] && namePtr) {
+        self.name = [[FFMemory shared] readIL2CPPString:namePtr];
     }
     
     // Read team
     int32_t team = 0;
-    [FFMemory read:addr + OFF_PLAYER_TEAM to:&team size:4];
+    [[FFMemory shared] read:addr + OFF_PLAYER_TEAM to:&team size:4];
     self.teamId = team;
     
     // Read HP from RepData
     uint64_t repData = 0;
-    if ([FFMemory readPtr:addr + OFF_PLAYER_REPDATA to:&repData] && repData) {
+    if ([[FFMemory shared] readPtr:addr + OFF_PLAYER_REPDATA to:&repData] && repData) {
         int32_t hp = 0, maxHp = 0;
-        [FFMemory read:repData + OFF_REP_HP to:&hp size:4];
-        [FFMemory read:repData + OFF_REP_MAX_HP to:&maxHp size:4];
+        [[FFMemory shared] read:repData + OFF_REP_HP to:&hp size:4];
+        [[FFMemory shared] read:repData + OFF_REP_MAX_HP to:&maxHp size:4];
         self.hp = hp;
         self.maxHp = maxHp;
         self.alive = (hp > 0);
@@ -40,10 +40,10 @@
     
     // Read flags
     uint8_t flags = 0;
-    [FFMemory readU8:addr + OFF_PLAYER_IS_BOT to:&flags];
+    [[FFMemory shared] readU8:addr + OFF_PLAYER_IS_BOT to:&flags];
     self.isBot = (flags != 0);
     
-    [FFMemory readU8:addr + OFF_PLAYER_IS_KNOCKED to:&flags];
+    [[FFMemory shared] readU8:addr + OFF_PLAYER_IS_KNOCKED to:&flags];
     self.knocked = (flags != 0);
     
     // Read bones (head, chest, feet)
@@ -51,21 +51,21 @@
     float boneData[3];
     
     // Head bone
-    if ([FFMemory read:addr + OFF_BONE_HEAD to:boneData size:12]) {
+    if ([[FFMemory shared] read:addr + OFF_BONE_HEAD to:boneData size:12]) {
         self.headX = boneData[0];
         self.headY = boneData[1];
         self.headZ = boneData[2];
     }
     
     // Chest bone
-    if ([FFMemory read:addr + OFF_BONE_CHEST to:boneData size:12]) {
+    if ([[FFMemory shared] read:addr + OFF_BONE_CHEST to:boneData size:12]) {
         self.chestX = boneData[0];
         self.chestY = boneData[1];
         self.chestZ = boneData[2];
     }
     
     // Body bone (feet)
-    if ([FFMemory read:addr + OFF_BONE_BODY to:boneData size:12]) {
+    if ([[FFMemory shared] read:addr + OFF_BONE_BODY to:boneData size:12]) {
         self.bodyX = boneData[0];
         self.bodyY = boneData[1];
         self.bodyZ = boneData[2];
@@ -129,7 +129,7 @@
     NSLog(@"[GameReader] Resolving game objects...");
     
     // Get MatchGame instance (static field)
-    _matchInstance = [FFGetStaticField("MatchGame", "MatchGame", "m_Match") pointerValue];
+    _matchInstance = FFGetStaticField(FFClassByName("MatchGame"), "m_Match");
     if (!_matchInstance) {
         NSLog(@"[GameReader] Failed to get MatchGame instance");
         return NO;
@@ -138,12 +138,12 @@
     
     // Get entity dictionary
     uint64_t dictPtr = 0;
-    [FFMemory readPtr:_matchInstance + OFF_ENTITY_DICT to:&dictPtr];
+    [[FFMemory shared] readPtr:_matchInstance + OFF_ENTITY_DICT to:&dictPtr];
     _entityDict = dictPtr;
     NSLog(@"[GameReader] EntityDict: 0x%llX", _entityDict);
     
     // Get local player
-    _localPlayer = [FFGetStaticField("MatchGame", "MatchGame", "LocalPlayer") pointerValue];
+    _localPlayer = FFGetStaticField(FFClassByName("MatchGame"), "LocalPlayer");
     NSLog(@"[GameReader] LocalPlayer: 0x%llX", _localPlayer);
     
     NSLog(@"[GameReader] Resolved OK");
@@ -159,8 +159,8 @@
     uint64_t items = 0, array = 0;
     int32_t count = 0;
     
-    [FFMemory readPtr:_entityDict + 0x10 to:&items]; // buckets    [FFMemory read:_entityDict + 0x18 to:&count size:4];
-    [FFMemory readPtr:_entityDict + 0x20 to:&array]; // entries
+    [[FFMemory shared] readPtr:_entityDict + 0x10 to:&items]; // buckets    [[FFMemory shared] read:_entityDict + 0x18 to:&count size:4];
+    [[FFMemory shared] readPtr:_entityDict + 0x20 to:&array]; // entries
     
     if (count <= 0 || count > 200) return players;
     
@@ -170,7 +170,7 @@
         uint64_t entityAddr = 0;
         
         // Value is at offset 8 in entry
-        [FFMemory readPtr:entryAddr + 8 to:&entityAddr];
+        [[FFMemory shared] readPtr:entryAddr + 8 to:&entityAddr];
         
         if (entityAddr && entityAddr != 0xFFFFFFFFFFFFFFFF) {
             FFPlayer *p = [FFPlayer new];
@@ -195,14 +195,14 @@
 - (int)localTeamId {
     if (!_localPlayer) return -1;
     int32_t team = 0;
-    [FFMemory read:_localPlayer + OFF_PLAYER_TEAM to:&team size:4];
+    [[FFMemory shared] read:_localPlayer + OFF_PLAYER_TEAM to:&team size:4];
     return team;
 }
 
 - (int)matchStatus {
     if (!_matchInstance) return 0;
     int32_t status = 0;
-    [FFMemory read:_matchInstance + OFF_MATCH_STATUS to:&status size:4];
+    [[FFMemory shared] read:_matchInstance + OFF_MATCH_STATUS to:&status size:4];
     return status;
 }
 
@@ -212,22 +212,22 @@
 
 - (void)cameraMatrix:(float *)outMatrix {
     // Read from camera object
-    uint64_t camera = [FFGetStaticField("UnityEngine", "Camera", "main") pointerValue];
+    uint64_t camera = FFGetStaticField(FFClassByName("UnityEngine"), "main");
     if (camera) {
         // Read view-projection matrix
         // Unity Camera has internal matrix at known offset
         // This is simplified - need to find actual offset
         uint64_t camData = 0;
-        [FFMemory readPtr:camera + OFF_CAMERA_MATRIX to:&camData];
+        [[FFMemory shared] readPtr:camera + OFF_CAMERA_MATRIX to:&camData];
         if (camData) {
-            [FFMemory read:camData to:outMatrix size:64]; // 16 floats
+            [[FFMemory shared] read:camData to:outMatrix size:64]; // 16 floats
         }
     }
 }
 
 - (void)localPosition:(float *)outPos {
     if (_localPlayer) {
-        [FFMemory read:_localPlayer + OFF_LOCAL_POS to:outPos size:12]; // Vector3
+        [[FFMemory shared] read:_localPlayer + OFF_LOCAL_POS to:outPos size:12]; // Vector3
     }
 }
 

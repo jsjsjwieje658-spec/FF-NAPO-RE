@@ -109,10 +109,10 @@ void* FFClassByName(const char* className) {
     if (!domain) return NULL;
     
     uint32_t count = 0;
-    void **assemblies = p_il2cpp_domain_get_assemblies(domain, &count);
+    void *assemblies_raw = p_il2cpp_domain_get_assemblies(domain, &count);
     
     for (uint32_t i = 0; i < count; i++) {
-        void *image = p_il2cpp_assembly_get_image(assemblies[i]);
+        void *image = p_il2cpp_assembly_get_image(((void**)assemblies_raw)[i]);
         if (!image) continue;
         
         // Try with empty namespace first (global)

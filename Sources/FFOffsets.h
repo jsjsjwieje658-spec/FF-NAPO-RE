@@ -70,3 +70,20 @@
 // hoặc tìm thủ công trong dump.cs mới nhất.
 // Chạy: python3 auto_offset.py dump.cs -o Sources/FFOffsets.h
 // ============================================================
+
+// Missing offsets (added for compilation)
+#ifndef OFF_PLAYER_REPDATA
+#define OFF_PLAYER_REPDATA              0x4C0   // Player.RepData (ReplicationEntity*)
+#endif
+#ifndef OFF_REP_MAX_HP
+#define OFF_REP_MAX_HP                  OFF_HP_MAX
+#endif
+#ifndef OFF_CAMERA_MATRIX
+#define OFF_CAMERA_MATRIX               0x00    // TODO: verify
+#endif
+#ifndef OFF_LOCAL_POS
+#define OFF_LOCAL_POS                   0x00    // TODO: verify
+#endif
+#ifndef OFF_MATCH_STATUS
+#define OFF_MATCH_STATUS                0x00    // TODO: verify
+#endif

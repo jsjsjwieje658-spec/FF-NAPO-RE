@@ -1,4 +1,5 @@
 #import "FFGame.h"
+#import <UIKit/UIKit.h>
 #import "FFCore.h"
 #import "FFOffsets.h"
 #include <math.h>
@@ -129,9 +130,11 @@
         if (headNode) {
             uint64_t transform = FFRead64(headNode + OFF_GO_TRANSFORM);
             if (transform) {
-                p.headPos.x = FFReadF32(transform + OFF_TRANSFORM_POS);
-                p.headPos.y = FFReadF32(transform + OFF_TRANSFORM_POS + 4);
-                p.headPos.z = FFReadF32(transform + OFF_TRANSFORM_POS + 8);
+                FFVector3 hp = p.headPos;
+                hp.x = FFReadF32(transform + OFF_TRANSFORM_POS);
+                hp.y = FFReadF32(transform + OFF_TRANSFORM_POS + 4);
+                hp.z = FFReadF32(transform + OFF_TRANSFORM_POS + 8);
+                p.headPos = hp;
             }
         }
         
@@ -140,9 +143,11 @@
         if (chestNode) {
             uint64_t transform = FFRead64(chestNode + OFF_GO_TRANSFORM);
             if (transform) {
-                p.chestPos.x = FFReadF32(transform + OFF_TRANSFORM_POS);
-                p.chestPos.y = FFReadF32(transform + OFF_TRANSFORM_POS + 4);
-                p.chestPos.z = FFReadF32(transform + OFF_TRANSFORM_POS + 8);
+                FFVector3 cp = p.chestPos;
+                cp.x = FFReadF32(transform + OFF_TRANSFORM_POS);
+                cp.y = FFReadF32(transform + OFF_TRANSFORM_POS + 4);
+                cp.z = FFReadF32(transform + OFF_TRANSFORM_POS + 8);
+                p.chestPos = cp;
             }
         }
         
