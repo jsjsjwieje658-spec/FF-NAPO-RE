@@ -25,6 +25,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y \
             clang \
+            libplist-dev \
             libssl-dev \
             libxml2-dev \
             pkg-config \
@@ -34,10 +35,25 @@ jobs:
             curl \
             unzip \
             zip \
-            libplist-utils
+            xz-utils \
+            libtinfo5 \
+            libncurses5
 
       # ============================================================
-      # SETUP THEOS FOR LINUX
+      # SETUP LDID (cần libplist-dev)
+      # ============================================================
+      - name: Setup ldid
+        run: |
+          cd /tmp
+          git clone https://github.com/ProcursusTeam/ldid.git
+          cd ldid
+          git submodule update --init --recursive
+          make -j$(nproc)
+          sudo cp ldid /usr/local/bin/
+          ldid 2>&1 | head -3 || echo "ldid installed"
+
+      # ============================================================
+      # SETUP THEOS + IOS TOOLCHAIN CHO LINUX
       # ============================================================
       - name: Setup Theos
         run: |
@@ -47,64 +63,61 @@ jobs:
           # Clone Theos
           git clone --recursive https://github.com/theos/theos.git $THEOS
           
-          # Download iOS SDK from correct source
+          # Download iOS SDK
           mkdir -p $THEOS/sdks
           cd $THEOS/sdks
           
-          # Try multiple sources for SDK
-          SDK_FOUND=0
+          SDK_OK=0
           for URL in \
             "https://github.com/theos/sdks/releases/download/master/iPhoneOS16.5.sdk.tar.xz" \
-            "https://github.com/theos/sdks/raw/master/iPhoneOS16.5.sdk.tar.xz" \
-            "https://github.com/theos/sdks/raw/master/iPhoneOS15.6.sdk.tar.xz"; do
-            echo "Trying: $URL"
-            if curl -fsSL -o sdk.tar.xz "$URL" 2>/dev/null; then
-              if tar xf sdk.tar.xz 2>/dev/null; then
-                rm -f sdk.tar.xz
-                SDK_FOUND=1
-                echo "SDK downloaded successfully"
-                break
-              fi
+            "https://github.com/theos/sdks/raw/master/iPhoneOS16.5.sdk.tar.xz"; do
+            if curl -fsSL -o sdk.tar.xz "$URL" 2>/dev/null && tar xf sdk.tar.xz 2>/dev/null; then
+              rm -f sdk.tar.xz
+              SDK_OK=1
+              echo "SDK downloaded"
+              break
             fi
             rm -f sdk.tar.xz
           done
           
-          if [ "$SDK_FOUND" = "0" ]; then
-            echo "WARNING: Could not download SDK, creating minimal stub"
-            mkdir -p iPhoneOS16.5.sdk/usr/include
-            echo "SDK stub created"
+          if [ "$SDK_OK" = "0" ]; then
+            echo "WARNING: SDK download failed"
           fi
           
-          ls -la $THEOS/sdks/
-          
-          # Setup toolchain (optional)
+          # Download iOS cross-compilation toolchain for Linux
           mkdir -p $THEOS/toolchain
           cd $THEOS/toolchain
           
-          echo "Theos setup complete"
-
-      # ============================================================
-      # SETUP LDID
-      # ============================================================
-      - name: Setup ldid
-        run: |
-          # Build ldid from source
-          cd /tmp
-          git clone https://github.com/ProcursusTeam/ldid.git
-          cd ldid
-          git submodule update --init --recursive
-          make -j$(nproc) LDFLAGS="-lssl -lcrypto" || \
-          make -j$(nproc) || true
-          if [ -f ldid ]; then
-            sudo cp ldid /usr/local/bin/
-            echo "ldid installed"
-          else
-            echo "Building ldid failed, trying alternative..."
-            # Try alternative: download pre-built
-            curl -sL -o /usr/local/bin/ldid https://github.com/ProcursusTeam/ldid/releases/download/v2.3.1/ldid_linux_x86_64
-            chmod +x /usr/local/bin/ldid
+          TOOLCHAIN_OK=0
+          for URL in \
+            "https://github.com/sbingner/llvm-project/releases/download/v14.0.0-1/linux-ios-arm64e-clang-toolchain.tar.lzma" \
+            "https://github.com/sbingner/llvm-project/releases/latest/download/linux-ios-arm64e-clang-toolchain.tar.lzma"; do
+            echo "Trying toolchain: $URL"
+            if curl -fsSL -o toolchain.tar.lzma "$URL" 2>/dev/null; then
+              if tar xf toolchain.tar.lzma 2>/dev/null; then
+                rm -f toolchain.tar.lzma
+                TOOLCHAIN_OK=1
+                echo "Toolchain downloaded"
+                break
+              fi
+            fi
+            rm -f toolchain.tar.lzma
+          done
+          
+          if [ "$TOOLCHAIN_OK" = "0" ]; then
+            echo "Toolchain download failed, trying alternative..."
+            # Try theos default toolchain setup
+            $THEOS/bin/install-toolchain 2>/dev/null || true
           fi
-          ldid 2>&1 | head -3 || echo "ldid check failed"
+          
+          # Check what we have
+          echo "=== Theos structure ==="
+          ls -la $THEOS/
+          echo "=== Toolchain ==="
+          ls -la $THEOS/toolchain/ 2>/dev/null || echo "No toolchain dir"
+          find $THEOS/toolchain -name "clang*" 2>/dev/null | head -5 || echo "No clang found"
+          echo "=== SDKs ==="
+          ls -la $THEOS/sdks/ 2>/dev/null || echo "No SDKs"
 
       # ============================================================
       # TEST AUTO_OFFSET
@@ -114,17 +127,16 @@ jobs:
           python3 -m py_compile auto_offset.py && echo "Syntax OK"
           mkdir -p /tmp/test
           printf 'namespace MatchGame {\n  public class MatchGame {\n    public static MatchGame m_Match; // 0x0\n  }\n}\n' > /tmp/test/dump.cs
-          python3 auto_offset.py /tmp/test/dump.cs -o /tmp/test/out.h --version test 2>&1 | tail -5
+          python3 auto_offset.py /tmp/test/dump.cs -o /tmp/test/out.h --version test 2>&1 | tail -3
           echo "auto_offset test PASSED"
 
       # ============================================================
-      # VERIFY SOURCE STRUCTURE
+      # VERIFY SOURCES
       # ============================================================
       - name: Verify sources
         run: |
           echo "=== Source files ==="
           find Sources/ -name "*.h" -o -name "*.m" -o -name "*.mm" | sort
-          echo "=== Checking required files ==="
           MISSING=0
           for f in \
             Sources/FFEntry.m \
@@ -140,9 +152,7 @@ jobs:
             Sources/FFConfig.h Sources/FFConfig.mm \
             Sources/FFAntiDetect.h Sources/FFAntiDetect.mm \
             Sources/FFOffsets.h; do
-            if [ -f "$f" ]; then
-              echo "OK: $f"
-            else
+            if [ ! -f "$f" ]; then
               echo "MISSING: $f"
               MISSING=1
             fi
@@ -156,39 +166,75 @@ jobs:
       - name: Build with Theos
         run: |
           export THEOS=$THEOS
-          export PATH=$THEOS/toolchain/linux/iphone/bin:$PATH
           
+          echo "=== Build environment ==="
           echo "THEOS=$THEOS"
-          echo "PATH=$PATH"
-          which clang || echo "clang not in PATH"
-          which ldid || echo "ldid not in PATH"
+          echo "=== Toolchain check ==="
+          find $THEOS/toolchain -type f -name "clang*" 2>/dev/null | head -3
+          echo "=== SDK check ==="
+          ls $THEOS/sdks/ 2>/dev/null
           
-          # Try to build
+          # Build
+          cd $GITHUB_WORKSPACE
           make clean 2>/dev/null || true
+          
+          # Capture output
           make package FINALPACKAGE=1 2>&1 | tee build.log || true
           
           echo "=== Build log tail ==="
-          tail -50 build.log
+          tail -30 build.log
+          
+          echo "=== Checking for dylib ==="
+          find . -name "*.dylib" -type f 2>/dev/null
+          
+          # FAIL if no real dylib was produced
+          DYLIB_FOUND=0
+          for f in $(find . -name "*.dylib" -type f 2>/dev/null); do
+            SIZE=$(stat -f%z "$f" 2>/dev/null || stat -c%s "$f" 2>/dev/null || echo 0)
+            echo "Found: $f ($SIZE bytes)"
+            if [ "$SIZE" -gt 100 ]; then
+              DYLIB_FOUND=1
+            fi
+          done
+          
+          if [ "$DYLIB_FOUND" = "0" ]; then
+            echo "ERROR: No valid dylib produced (build failed)"
+            grep -E "error:|Error|fatal" build.log | head -20 || true
+            exit 1
+          fi
+          
+          echo "Build produced valid dylib"
 
       # ============================================================
-      # PACKAGE IPA (if build succeeds)
+      # PACKAGE IPA
       # ============================================================
       - name: Package IPA
         run: |
-          # Create IPA structure
           mkdir -p IPA/Payload
           
-          # Copy dylib
-          if [ -f .theos/obj/NAPOESP.dylib ]; then
-            cp .theos/obj/NAPOESP.dylib IPA/Payload/
-          elif [ -f .theos/obj/debug/NAPOESP.dylib ]; then
-            cp .theos/obj/debug/NAPOESP.dylib IPA/Payload/
-          else
-            echo "WARNING: dylib not found, creating placeholder"
-            echo "placeholder" > IPA/Payload/NAPOESP.dylib
+          # Find the real dylib
+          DYLIB_PATH=""
+          for f in $(find . -name "*.dylib" -type f 2>/dev/null); do
+            SIZE=$(stat -f%z "$f" 2>/dev/null || stat -c%s "$f" 2>/dev/null || echo 0)
+            if [ "$SIZE" -gt 100 ]; then
+              DYLIB_PATH="$f"
+              break
+            fi
+          done
+          
+          if [ -z "$DYLIB_PATH" ]; then
+            echo "ERROR: No valid dylib found"
+            exit 1
           fi
           
-          # Create minimal Info.plist
+          echo "Using dylib: $DYLIB_PATH"
+          cp "$DYLIB_PATH" IPA/Payload/NAPOESP.dylib
+          
+          # Verify
+          ls -la IPA/Payload/NAPOESP.dylib
+          file IPA/Payload/NAPOESP.dylib
+          
+          # Create Info.plist
           cat > IPA/Payload/Info.plist << 'PLIST'
           <?xml version="1.0" encoding="UTF-8"?>
           <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -206,7 +252,7 @@ jobs:
           </plist>
           PLIST
           
-          # Sign with ldid
+          # Sign
           ldid -S IPA/Payload/NAPOESP.dylib 2>/dev/null || echo "ldid sign skipped"
           
           # Create IPA
@@ -224,14 +270,18 @@ jobs:
         run: |
           echo "=== Build Results ==="
           if grep -q "error:" build.log 2>/dev/null; then
-            echo "BUILD HAD ERRORS:"
+            echo "BUILD ERRORS:"
             grep "error:" build.log | head -20
           else
-            echo "No compilation errors found"
+            echo "No compilation errors"
           fi
           
           if [ -f NAPO-ESP-RE.ipa ]; then
-            echo "IPA created: $(ls -la NAPO-ESP-RE.ipa)"
+            SIZE=$(stat -f%z NAPO-ESP-RE.ipa 2>/dev/null || stat -c%s NAPO-ESP-RE.ipa 2>/dev/null || echo 0)
+            echo "IPA size: $SIZE bytes"
+            if [ "$SIZE" -lt 1000 ]; then
+              echo "WARNING: IPA suspiciously small"
+            fi
           fi
 
       # ============================================================
@@ -242,7 +292,7 @@ jobs:
         with:
           name: NAPO-ESP-RE-IPA
           path: NAPO-ESP-RE.ipa
-          if-no-files-found: warn
+          if-no-files-found: error
 
       - name: Upload build log
         uses: actions/upload-artifact@v4
