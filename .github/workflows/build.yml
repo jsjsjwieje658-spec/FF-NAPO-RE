@@ -177,10 +177,11 @@ jobs:
           # 3. Sign binary with ldid + entitlements for TrollStore
           # Entitlements needed: task_for_pid-allow, get-task-allow, no-container
           if [ -f "Entitlements.plist" ]; then
-            ldid -S Entitlements.plist "$BINARY"
+            # ldid syntax: -S<entitlements.plist> (NO space!)
+            ldid -SEntitlements.plist "$BINARY"
             echo "Signed with entitlements: $BINARY"
             echo "=== Embedded entitlements ==="
-            ldid -e "$BINARY" | head -30
+            ldid -e "$BINARY" | head -30 || echo "(no entitlements shown)"
           else
             echo "ERROR: Entitlements.plist not found"
             exit 1
