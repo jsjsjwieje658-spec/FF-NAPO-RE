@@ -19,12 +19,8 @@ NAPOESP_FILES = \
     Sources/FFConfig.mm \
     Sources/FFAntiDetect.mm
 
-NAPOESP_CFLAGS = -fobjc-arc -Wno-deprecated-declarations -Wno-unused-variable
+NAPOESP_CFLAGS = -fobjc-arc -Wno-deprecated-declarations -Wno-unused-variable -Wno-unused-function
 NAPOESP_FRAMEWORKS = Foundation UIKit CoreGraphics CoreText QuartzCore IOKit
-NAPOOBJC_LIBRARIES = substrate
 NAPOESP_LIBRARIES = substrate
 
 include $(THEOS_MAKE_PATH)/tweak.mk
-
-after-install::
-	install.exec "killall -9 FreeFire || true"
