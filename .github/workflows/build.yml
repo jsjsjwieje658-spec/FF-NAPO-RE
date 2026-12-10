@@ -1,4 +1,4 @@
-name: Build Dylib + Inject into Free Fire IPA
+name: Build IPA for TrollStore
 
 on:
   push:
@@ -20,35 +20,22 @@ jobs:
       # ============================================================
       # INSTALL DEPENDENCIES
       # ============================================================
-      - name: Install build dependencies
+      - name: Install dependencies
         run: |
           sudo apt-get update -y || true
           sudo apt-get install -y --no-install-recommends \
-            clang \
-            libplist-dev \
-            libssl-dev \
-            pkg-config \
-            build-essential \
-            perl \
-            git \
-            curl \
-            unzip \
-            zip \
-            xz-utils \
-            || true
+            clang libplist-dev libssl-dev pkg-config \
+            build-essential perl git curl unzip zip xz-utils || true
 
       # ============================================================
       # SETUP LDID
       # ============================================================
       - name: Setup ldid
         run: |
-          cd /tmp
-          git clone https://github.com/ProcursusTeam/ldid.git
-          cd ldid
+          cd /tmp && git clone https://github.com/ProcursusTeam/ldid.git && cd ldid
           git submodule update --init --recursive
           make -j$(nproc)
           sudo cp ldid /usr/local/bin/
-          ldid 2>&1 | head -1 || true
 
       # ============================================================
       # SETUP THEOS + TOOLCHAIN
@@ -58,11 +45,11 @@ jobs:
           export THEOS=$HOME/theos
           echo "THEOS=$THEOS" >> $GITHUB_ENV
           
-          # Download libtinfo5 from Ubuntu 20.04
+          # libtinfo5
           cd /tmp
-          curl -fsSL -o libtinfo5.deb "http://archive.ubuntu.com/ubuntu/pool/universe/n/ncurses/libtinfo5_6.2-0ubuntu2_amd64.deb" || true
-          if [ -f libtinfo5.deb ]; then
-            dpkg-deb -x libtinfo5.deb /tmp/lt5
+          curl -fsSL -o lt5.deb "http://archive.ubuntu.com/ubuntu/pool/universe/n/ncurses/libtinfo5_6.2-0ubuntu2_amd64.deb" || true
+          if [ -f lt5.deb ]; then
+            dpkg-deb -x lt5.deb /tmp/lt5
             sudo cp /tmp/lt5/lib/x86_64-linux-gnu/libtinfo.so.5* /usr/lib/x86_64-linux-gnu/ 2>/dev/null || true
             sudo ldconfig
           fi
@@ -70,37 +57,32 @@ jobs:
           # Clone Theos
           git clone --recursive https://github.com/theos/theos.git $THEOS
           
-          # Download iOS SDK
-          mkdir -p $THEOS/sdks
-          cd $THEOS/sdks
+          # iOS SDK
+          mkdir -p $THEOS/sdks && cd $THEOS/sdks
           curl -fsSL -o sdk.tar.xz "https://github.com/theos/sdks/releases/download/master-146e41f/iPhoneOS16.5.sdk.tar.xz" && \
           tar xf sdk.tar.xz && rm sdk.tar.xz
           
-          # Download iOS toolchain
-          mkdir -p $THEOS/toolchain
-          cd $THEOS/toolchain
-          curl -fsSL -o toolchain.tar.lzma "https://github.com/sbingner/llvm-project/releases/latest/download/linux-ios-arm64e-clang-toolchain.tar.lzma" && \
-          tar xf toolchain.tar.lzma && rm toolchain.tar.lzma
+          # iOS toolchain
+          mkdir -p $THEOS/toolchain && cd $THEOS/toolchain
+          curl -fsSL -o tc.tar.lzma "https://github.com/sbingner/llvm-project/releases/latest/download/linux-ios-arm64e-clang-toolchain.tar.lzma" && \
+          tar xf tc.tar.lzma && rm tc.tar.lzma
           
-          # Symlink to expected path
+          # Symlink
           mkdir -p $THEOS/toolchain/linux
           ln -sf $THEOS/toolchain/ios-arm64e-clang-toolchain $THEOS/toolchain/linux/iphone
           
-          echo "Theos setup done"
+          echo "Theos ready"
 
       # ============================================================
-      # TEST AUTO_OFFSET
+      # TEST + VERIFY
       # ============================================================
       - name: Test auto_offset.py
         run: |
           python3 -m py_compile auto_offset.py && echo "OK"
           mkdir -p /tmp/t
           printf 'namespace MatchGame {\n  public class MatchGame {\n    public static MatchGame m_Match; // 0x0\n  }\n}\n' > /tmp/t/dump.cs
-          python3 auto_offset.py /tmp/t/dump.cs -o /tmp/t/out.h --version test 2>&1 | tail -2
+          python3 auto_offset.py /tmp/t/dump.cs -o /tmp/t/out.h --version test 2>&1 | tail -1
 
-      # ============================================================
-      # VERIFY SOURCES
-      # ============================================================
       - name: Verify sources
         run: |
           MISSING=0
@@ -114,155 +96,81 @@ jobs:
           [ "$MISSING" = "1" ] && exit 1 || echo "All sources OK"
 
       # ============================================================
-      # BUILD DYLIB
+      # BUILD IPA (application)
       # ============================================================
-      - name: Build dylib
+      - name: Build IPA
         run: |
           export THEOS=$THEOS
           cd $GITHUB_WORKSPACE
           
           make clean 2>/dev/null || true
-          make 2>&1 | tee build.log || true
+          make package FINALPACKAGE=1 2>&1 | tee build.log || true
           
           echo "=== Build tail ==="
-          tail -20 build.log
+          tail -30 build.log
           
-          echo "=== Check dylib ==="
-          DYLIB=$(find . -name "*.dylib" -type f -size +100c 2>/dev/null | head -1)
-          if [ -z "$DYLIB" ]; then
-            echo "ERROR: No dylib produced"
+          echo "=== Find IPA ==="
+          # Theos outputs .deb, we need to convert to IPA
+          DEB=$(find . -name "*.deb" -type f | head -1)
+          APP=$(find . -name "*.app" -type d | head -1)
+          
+          if [ -n "$APP" ]; then
+            echo "Found .app: $APP"
+            mkdir -p IPA/Payload
+            cp -r "$APP" IPA/Payload/
+            
+            # Get binary name
+            APP_NAME=$(basename "$APP" .app)
+            BINARY="IPA/Payload/$APP_NAME/$APP_NAME"
+            
+            if [ -f "$BINARY" ]; then
+              ldid -S "$BINARY" 2>/dev/null || true
+              echo "Signed: $BINARY"
+            fi
+            
+            cd IPA
+            zip -qr ../NAPO-ESP-RE.ipa Payload
+            cd ..
+            
+            ls -la NAPO-ESP-RE.ipa
+            echo "IPA created"
+          elif [ -n "$DEB" ]; then
+            echo "Found .deb: $DEB - extracting..."
+            dpkg-deb -x "$DEB" deb_extract
+            APP=$(find deb_extract -name "*.app" -type d | head -1)
+            if [ -n "$APP" ]; then
+              mkdir -p IPA/Payload
+              cp -r "$APP" IPA/Payload/
+              APP_NAME=$(basename "$APP" .app)
+              BINARY="IPA/Payload/$APP_NAME/$APP_NAME"
+              [ -f "$BINARY" ] && ldid -S "$BINARY" 2>/dev/null || true
+              cd IPA && zip -qr ../NAPO-ESP-RE.ipa Payload && cd ..
+              ls -la NAPO-ESP-RE.ipa
+            fi
+          else
+            echo "ERROR: No .app or .deb found"
             grep -E "error:|Error" build.log | head -10 || true
             exit 1
           fi
-          echo "Found: $DYLIB"
-          file "$DYLIB"
-          cp "$DYLIB" NAPOESP.dylib
-          ls -la NAPOESP.dylib
 
       # ============================================================
-      # DOWNLOAD FREE FIRE IPA + INJECT DYLIB
-      # ============================================================
-      - name: Download FF IPA
-        run: |
-          echo "Downloading Free Fire IPA..."
-          # Try decrypt.day (decrypted IPA)
-          curl -fsSL -L -o freefire.ipa \
-            "https://cdn.decrypt.day/ipa/1300146617/1.132.1" \
-            || curl -fsSL -L -o freefire.ipa \
-            "https://dl.decidemy.com/ipa/1300146617" \
-            || true
-          
-          if [ -f freefire.ipa ] && [ $(stat -c%s freefire.ipa 2>/dev/null || echo 0) -gt 1000000 ]; then
-            echo "FF IPA downloaded: $(ls -la freefire.ipa)"
-            FF_IPA_OK=1
-          else
-            echo "WARNING: FF IPA download failed, will create placeholder"
-            FF_IPA_OK=0
-          fi
-          echo "FF_IPA_OK=$FF_IPA_OK" >> $GITHUB_ENV
-
-      - name: Inject dylib into FF IPA
-        run: |
-          if [ "$FF_IPA_OK" != "1" ]; then
-            echo "Skipping injection - no FF IPA"
-            # Still create a test IPA with just our dylib
-            mkdir -p IPA/Payload
-            cp NAPOESP.dylib IPA/Payload/
-            cat > IPA/Payload/Info.plist << 'PLIST'
-          <?xml version="1.0" encoding="UTF-8"?>
-          <plist version="1.0">
-          <dict>
-            <key>CFBundleIdentifier</key><string>com.napo.esp.re</string>
-            <key>CFBundleName</key><string>NAPOESP</string>
-            <key>CFBundleVersion</key><string>1.0</string>
-            <key>CFBundlePackageType</key><string>APPL</string>
-          </dict>
-          </plist>
-          PLIST
-            cd IPA && zip -r ../NAPO-ESP-RE.ipa Payload && cd ..
-            exit 0
-          fi
-          
-          # Extract FF IPA
-          mkdir -p ff_extract
-          cd ff_extract
-          unzip -q ../freefire.ipa
-          
-          # Find the main binary
-          APP_DIR=$(find Payload -name "*.app" -type d | head -1)
-          if [ -z "$APP_DIR" ]; then
-            echo "ERROR: No .app found in FF IPA"
-            exit 1
-          fi
-          echo "App: $APP_DIR"
-          
-          # Find main binary (same name as .app)
-          BINARY="$APP_DIR/$(basename "$APP_DIR" .app)"
-          if [ ! -f "$BINARY" ]; then
-            BINARY=$(find "$APP_DIR" -maxdepth 1 -type f -perm +111 | head -1)
-          fi
-          echo "Binary: $BINARY"
-          
-          # Copy our dylib into the app
-          cp ../NAPOESP.dylib "$APP_DIR/"
-          
-          # Try insert_dylib / optool to inject load command
-          # Option 1: Use insert_dylib if available
-          if command -v insert_dylib &>/dev/null; then
-            insert_dylib --strip-codesig --inplace \
-              "@executable_path/NAPOESP.dylib" "$BINARY"
-          elif command -v optool &>/dev/null; then
-            optool install -c load -p @executable_path/NAPOESP.dylib \
-              -t "$BINARY"
-          else
-            echo "NOTE: No insert_dylib/optool, dylib placed in app bundle"
-            echo "Manual injection may be needed or use ldid"
-          fi
-          
-          # Sign everything with ldid
-          ldid -S "$BINARY" 2>/dev/null || true
-          ldid -S ../NAPOESP.dylib 2>/dev/null || true
-          
-          cd ..
-          
-          # Repack IPA
-          cd ff_extract
-          zip -qr ../NAPO-ESP-RE.ipa Payload
-          cd ..
-          
-          ls -la NAPO-ESP-RE.ipa
-          echo "IPA created with injected dylib"
-
-      # ============================================================
-      # CHECK RESULTS
+      # CHECK + UPLOAD
       # ============================================================
       - name: Check results
         run: |
           echo "=== Results ==="
           ls -la NAPO-ESP-RE.ipa 2>/dev/null || echo "No IPA"
-          ls -la NAPOESP.dylib 2>/dev/null || echo "No dylib"
-          
           if [ -f NAPO-ESP-RE.ipa ]; then
             SIZE=$(stat -c%s NAPO-ESP-RE.ipa 2>/dev/null || echo 0)
             echo "IPA size: $SIZE bytes"
           fi
-
-      # ============================================================
-      # UPLOAD
-      # ============================================================
-      - name: Upload dylib
-        uses: actions/upload-artifact@v4
-        with:
-          name: NAPOESP-dylib
-          path: NAPOESP.dylib
-          if-no-files-found: error
 
       - name: Upload IPA
         uses: actions/upload-artifact@v4
         with:
           name: NAPO-ESP-RE-IPA
           path: NAPO-ESP-RE.ipa
-          if-no-files-found: warn
+          if-no-files-found: error
 
       - name: Upload build log
         uses: actions/upload-artifact@v4
