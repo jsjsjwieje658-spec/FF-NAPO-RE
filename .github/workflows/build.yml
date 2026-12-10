@@ -79,8 +79,10 @@ jobs:
           
           SDK_OK=0
           for URL in \
-            "https://github.com/theos/sdks/releases/download/master/iPhoneOS16.5.sdk.tar.xz" \
-            "https://github.com/theos/sdks/raw/master/iPhoneOS16.5.sdk.tar.xz"; do
+            "https://github.com/theos/sdks/releases/download/master-146e41f/iPhoneOS16.5.sdk.tar.xz" \
+            "https://github.com/theos/sdks/releases/download/master-146e41f/iPhoneOS15.6.sdk.tar.xz" \
+            "https://github.com/theos/sdks/releases/download/master-146e41f/iPhoneOS14.5.sdk.tar.xz"; do
+            echo "Trying SDK: $URL"
             if curl -fsSL -o sdk.tar.xz "$URL" 2>/dev/null && tar xf sdk.tar.xz 2>/dev/null; then
               rm -f sdk.tar.xz
               SDK_OK=1
