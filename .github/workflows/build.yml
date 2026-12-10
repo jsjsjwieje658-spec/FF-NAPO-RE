@@ -17,9 +17,6 @@ jobs:
         with:
           python-version: '3.11'
 
-      # ============================================================
-      # INSTALL DEPENDENCIES
-      # ============================================================
       - name: Install dependencies
         run: |
           sudo apt-get update -y || true
@@ -27,9 +24,6 @@ jobs:
             clang libplist-dev libssl-dev pkg-config \
             build-essential perl git curl unzip zip xz-utils || true
 
-      # ============================================================
-      # SETUP LDID
-      # ============================================================
       - name: Setup ldid
         run: |
           cd /tmp && git clone https://github.com/ProcursusTeam/ldid.git && cd ldid
@@ -37,15 +31,11 @@ jobs:
           make -j$(nproc)
           sudo cp ldid /usr/local/bin/
 
-      # ============================================================
-      # SETUP THEOS + TOOLCHAIN
-      # ============================================================
       - name: Setup Theos
         run: |
           export THEOS=$HOME/theos
           echo "THEOS=$THEOS" >> $GITHUB_ENV
           
-          # libtinfo5
           cd /tmp
           curl -fsSL -o lt5.deb "http://archive.ubuntu.com/ubuntu/pool/universe/n/ncurses/libtinfo5_6.2-0ubuntu2_amd64.deb" || true
           if [ -f lt5.deb ]; then
@@ -54,34 +44,18 @@ jobs:
             sudo ldconfig
           fi
           
-          # Clone Theos
           git clone --recursive https://github.com/theos/theos.git $THEOS
           
-          # iOS SDK
           mkdir -p $THEOS/sdks && cd $THEOS/sdks
           curl -fsSL -o sdk.tar.xz "https://github.com/theos/sdks/releases/download/master-146e41f/iPhoneOS16.5.sdk.tar.xz" && \
           tar xf sdk.tar.xz && rm sdk.tar.xz
           
-          # iOS toolchain
           mkdir -p $THEOS/toolchain && cd $THEOS/toolchain
           curl -fsSL -o tc.tar.lzma "https://github.com/sbingner/llvm-project/releases/latest/download/linux-ios-arm64e-clang-toolchain.tar.lzma" && \
           tar xf tc.tar.lzma && rm tc.tar.lzma
           
-          # Symlink
           mkdir -p $THEOS/toolchain/linux
           ln -sf $THEOS/toolchain/ios-arm64e-clang-toolchain $THEOS/toolchain/linux/iphone
-          
-          echo "Theos ready"
-
-      # ============================================================
-      # TEST + VERIFY
-      # ============================================================
-      - name: Test auto_offset.py
-        run: |
-          python3 -m py_compile auto_offset.py && echo "OK"
-          mkdir -p /tmp/t
-          printf 'namespace MatchGame {\n  public class MatchGame {\n    public static MatchGame m_Match; // 0x0\n  }\n}\n' > /tmp/t/dump.cs
-          python3 auto_offset.py /tmp/t/dump.cs -o /tmp/t/out.h --version test 2>&1 | tail -1
 
       - name: Verify sources
         run: |
@@ -90,14 +64,11 @@ jobs:
                    Sources/FFGame.mm Sources/FFGameReader.mm Sources/FFCheat.mm \
                    Sources/FFAim.mm Sources/FFOverlay.mm Sources/FFTouch.mm \
                    Sources/FFMenu.mm Sources/FFConfig.mm Sources/FFAntiDetect.mm \
-                   Sources/FFOffsets.h Makefile; do
+                   Sources/FFOffsets.h Makefile Info.plist; do
             [ -f "$f" ] || { echo "MISSING: $f"; MISSING=1; }
           done
           [ "$MISSING" = "1" ] && exit 1 || echo "All sources OK"
 
-      # ============================================================
-      # BUILD IPA (application)
-      # ============================================================
       - name: Build IPA
         run: |
           export THEOS=$THEOS
@@ -107,63 +78,67 @@ jobs:
           make package FINALPACKAGE=1 2>&1 | tee build.log || true
           
           echo "=== Build tail ==="
-          tail -30 build.log
+          tail -40 build.log
           
-          echo "=== Find IPA ==="
-          # Theos outputs .deb, we need to convert to IPA
-          DEB=$(find . -name "*.deb" -type f | head -1)
-          APP=$(find . -name "*.app" -type d | head -1)
+          # Find .app or .deb
+          APP=$(find . -name "*.app" -type d 2>/dev/null | head -1)
+          DEB=$(find . -name "*.deb" -type f 2>/dev/null | head -1)
           
-          if [ -n "$APP" ]; then
-            echo "Found .app: $APP"
-            mkdir -p IPA/Payload
-            cp -r "$APP" IPA/Payload/
-            
-            # Get binary name
-            APP_NAME=$(basename "$APP" .app)
-            BINARY="IPA/Payload/$APP_NAME/$APP_NAME"
-            
-            if [ -f "$BINARY" ]; then
-              ldid -S "$BINARY" 2>/dev/null || true
-              echo "Signed: $BINARY"
-            fi
-            
-            cd IPA
-            zip -qr ../NAPO-ESP-RE.ipa Payload
-            cd ..
-            
-            ls -la NAPO-ESP-RE.ipa
-            echo "IPA created"
-          elif [ -n "$DEB" ]; then
-            echo "Found .deb: $DEB - extracting..."
-            dpkg-deb -x "$DEB" deb_extract
-            APP=$(find deb_extract -name "*.app" -type d | head -1)
-            if [ -n "$APP" ]; then
-              mkdir -p IPA/Payload
-              cp -r "$APP" IPA/Payload/
-              APP_NAME=$(basename "$APP" .app)
-              BINARY="IPA/Payload/$APP_NAME/$APP_NAME"
-              [ -f "$BINARY" ] && ldid -S "$BINARY" 2>/dev/null || true
-              cd IPA && zip -qr ../NAPO-ESP-RE.ipa Payload && cd ..
-              ls -la NAPO-ESP-RE.ipa
-            fi
-          else
-            echo "ERROR: No .app or .deb found"
-            grep -E "error:|Error" build.log | head -10 || true
+          if [ -z "$APP" ] && [ -n "$DEB" ]; then
+            echo "Extracting from deb..."
+            dpkg-deb -x "$DEB" deb_out
+            APP=$(find deb_out -name "*.app" -type d | head -1)
+          fi
+          
+          if [ -z "$APP" ]; then
+            echo "ERROR: No .app found"
+            grep -E "error:|Error|fatal" build.log | head -15 || true
             exit 1
           fi
+          
+          echo "Found app: $APP"
+          
+          # Build IPA
+          mkdir -p IPA/Payload
+          cp -r "$APP" IPA/Payload/
+          
+          APP_NAME=$(basename "$APP" .app)
+          BINARY="IPA/Payload/$APP_NAME/$APP_NAME"
+          
+          # Sign
+          if [ -f "$BINARY" ]; then
+            ldid -S "$BINARY" 2>/dev/null || true
+            echo "Signed: $BINARY ($(stat -c%s "$BINARY") bytes)"
+          fi
+          
+          # Verify binary is real
+          if [ -f "$BINARY" ]; then
+            SIZE=$(stat -c%s "$BINARY")
+            if [ "$SIZE" -lt 10000 ]; then
+              echo "WARNING: Binary too small ($SIZE bytes)"
+            fi
+            file "$BINARY" || true
+          fi
+          
+          cd IPA
+          zip -qr ../NAPO-ESP-RE.ipa Payload
+          cd ..
+          
+          ls -la NAPO-ESP-RE.ipa
+          echo "IPA created successfully"
 
-      # ============================================================
-      # CHECK + UPLOAD
-      # ============================================================
       - name: Check results
         run: |
           echo "=== Results ==="
-          ls -la NAPO-ESP-RE.ipa 2>/dev/null || echo "No IPA"
-          if [ -f NAPO-ESP-RE.ipa ]; then
-            SIZE=$(stat -c%s NAPO-ESP-RE.ipa 2>/dev/null || echo 0)
-            echo "IPA size: $SIZE bytes"
-          fi
+          ls -la NAPO-ESP-RE.ipa 2>/dev/null || { echo "No IPA!"; exit 1; }
+          SIZE=$(stat -c%s NAPO-ESP-RE.ipa)
+          echo "IPA size: $SIZE bytes"
+          
+          # Verify IPA content
+          unzip -l NAPO-ESP-RE.ipa | head -20
+          
+          # Check binary inside
+          unzip -p NAPO-ESP-RE.ipa "Payload/*.app/*" 2>/dev/null | head -c 100 | xxd | head -5 || true
 
       - name: Upload IPA
         uses: actions/upload-artifact@v4

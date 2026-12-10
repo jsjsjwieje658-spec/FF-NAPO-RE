@@ -21,13 +21,12 @@ NAPOESP_FILES = \
 
 NAPOESP_CFLAGS = -fobjc-arc -Wno-deprecated-declarations -Wno-unused-variable -Wno-unused-function
 NAPOESP_FRAMEWORKS = Foundation UIKit CoreGraphics CoreText QuartzCore IOKit
-NAPOESP_LIBRARIES = substrate
+NAPOESP_LIBRARIES =
 
 NAPOESP_INSTALL_PATH = /Applications
+
+# Bundle Info.plist
 NAPOESP_BUNDLE_NAME = NAPOESP
 NAPOESP_BUNDLE_IDENTIFIER = com.napo.esp.re
 
 include $(THEOS_MAKE_PATH)/application.mk
-
-after-install::
-	install.exec "killall -9 NAPOESP || true"
