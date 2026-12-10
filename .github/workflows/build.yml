@@ -38,10 +38,14 @@ jobs:
 
       - name: Setup ldid
         run: |
+          # Ensure libplist-dev is installed for ldid
+          sudo apt-get install -y libplist-dev 2>/dev/null || true
+          
           cd /tmp && git clone https://github.com/ProcursusTeam/ldid.git && cd ldid
           git submodule update --init --recursive
           make -j$(nproc)
           sudo cp ldid /usr/local/bin/
+          ldid 2>&1 | head -1 || echo "ldid ready"
 
       - name: Setup Theos
         run: |
