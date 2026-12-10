@@ -15,6 +15,9 @@ typedef struct { float m[4][4]; } FFMatrix4x4;
 @property (nonatomic, copy) NSString *name;
 @property (nonatomic, assign) FFVector3 worldPos, headPos, chestPos;
 @property (nonatomic, assign) CGPoint headScreen, feetScreen, center;
+@property (nonatomic, assign) float headScreenX, headScreenY;
+@property (nonatomic, assign) float feetScreenX, feetScreenY;
+@property (nonatomic, assign) float chestScreenX, chestScreenY;
 @property (nonatomic, assign) float distance, screenHeight;
 @end
 

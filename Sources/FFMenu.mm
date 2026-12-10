@@ -1,4 +1,5 @@
 #import "FFMenu.h"
+#import <objc/runtime.h>
 #import "FFConfig.h"
 #import "FFCheat.h"
 

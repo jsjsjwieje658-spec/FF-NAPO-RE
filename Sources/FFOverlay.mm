@@ -1,4 +1,7 @@
 #import "FFOverlay.h"
+#ifndef MIN
+#define MIN(a,b) ((a)<(b)?(a):(b))
+#endif
 #import "FFGame.h"
 #import "FFGameReader.h"
 #import "FFConfig.h"
@@ -126,7 +129,7 @@
             [boxColor setStroke];
             CGContextSetLineWidth(ctx, 1);
             CGContextMoveToPoint(ctx, p.headScreenX, p.headScreenY);
-            CGContextAddLineToPoint(ctx, p.chestScreenX, p.chestScreenY);
+            CGContextAddLineToPoint(ctx, (p.headScreen.x+p.feetScreen.x)/2, (p.headScreen.y+p.feetScreen.y)/2);
             CGContextAddLineToPoint(ctx, p.feetScreenX, p.feetScreenY);
             CGContextStrokePath(ctx);
         }
