@@ -1,0 +1,50 @@
+name: Build
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Theos
+        run: |
+          git clone --recursive https://github.com/theos/theos.git $THEOS
+          echo "THEOS=$THEOS" >> $GITHUB_ENV
+          export THEOS=$THEOS
+          # Install SDK
+          curl -sL -o $THEOS/sdks/driverkit16.4.sdk.zip \
+            https://github.com/theos/sdks/raw/master/driverkit16.4.sdk.zip 2>/dev/null || true
+          mkdir -p $THEOS/sdks
+          # Use bundled SDK or download
+          ls $THEOS/sdks/ || true
+
+      - name: Build
+        run: |
+          export THEOS=$THEOS
+          make clean 2>/dev/null || true
+          make package FINALPACKAGE=1 2>&1 | tee build.log
+          
+      - name: Check build result
+        run: |
+          if grep -q "error:" build.log; then
+            echo "BUILD FAILED — errors found:"
+            grep "error:" build.log
+            exit 1
+          fi
+          echo "BUILD OK"
+          ls -la packages/ || ls -la .theos/ || true
+
+      - name: Upload package
+        uses: actions/upload-artifact@v4
+        with:
+          name: NAPO-ESP-RE
+          path: |
+            packages/*.deb
+            .theos/obj/*.dylib
+          if-no-files-found: warn
