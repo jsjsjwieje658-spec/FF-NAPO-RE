@@ -22,12 +22,11 @@ jobs:
       # ============================================================
       - name: Install build dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y \
+          sudo apt-get update -y || true
+          sudo apt-get install -y --no-install-recommends \
             clang \
             libplist-dev \
             libssl-dev \
-            libxml2-dev \
             pkg-config \
             build-essential \
             perl \
@@ -36,8 +35,19 @@ jobs:
             unzip \
             zip \
             xz-utils \
-            libtinfo6 \
-            libncurses6
+            || (echo "Retry with individual packages..." && \
+                sudo apt-get install -y clang || true && \
+                sudo apt-get install -y libplist-dev || true && \
+                sudo apt-get install -y build-essential || true && \
+                sudo apt-get install -y libssl-dev || true && \
+                sudo apt-get install -y pkg-config || true && \
+                sudo apt-get install -y perl || true && \
+                sudo apt-get install -y xz-utils || true)
+          
+          echo "=== Installed ==="
+          which clang && clang --version | head -1
+          which gcc && gcc --version | head -1
+          pkg-config --version || true
 
       # ============================================================
       # SETUP LDID (cần libplist-dev)
