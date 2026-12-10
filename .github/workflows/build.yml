@@ -80,7 +80,7 @@ jobs:
                    Sources/FFGame.mm Sources/FFGameReader.mm Sources/FFCheat.mm \
                    Sources/FFAim.mm Sources/FFOverlay.mm Sources/FFTouch.mm \
                    Sources/FFMenu.mm Sources/FFConfig.mm Sources/FFAntiDetect.mm \
-                   Sources/FFOffsets.h Makefile Info.plist; do
+                   Sources/FFOffsets.h Makefile Info.plist Entitlements.plist; do
             [ -f "$f" ] || { echo "MISSING: $f"; MISSING=1; }
           done
           [ "$MISSING" = "1" ] && exit 1 || echo "All sources OK"
@@ -172,9 +172,17 @@ jobs:
           CRE
           echo "Created _CodeSignature/CodeResources"
           
-          # 3. Sign binary with ldid (ad-hoc signature for TrollStore)
-          ldid -S "$BINARY"
-          echo "Signed: $BINARY"
+          # 3. Sign binary with ldid + entitlements for TrollStore
+          # Entitlements needed: task_for_pid-allow, get-task-allow, no-container
+          if [ -f "Entitlements.plist" ]; then
+            ldid -S Entitlements.plist "$BINARY"
+            echo "Signed with entitlements: $BINARY"
+            echo "=== Embedded entitlements ==="
+            ldid -e "$BINARY" | head -30
+          else
+            echo "ERROR: Entitlements.plist not found"
+            exit 1
+          fi
           
           # 4. Verify Info.plist in IPA
           echo "=== IPA structure ==="

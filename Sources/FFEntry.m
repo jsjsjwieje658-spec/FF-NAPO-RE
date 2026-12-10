@@ -27,6 +27,8 @@
     UITextView *_logView;
     UIButton *_startBtn;
     UIButton *_stopBtn;
+    UIButton *_scanBtn;
+    NSMutableArray *_processList;
     NSTimer *_timer;
 }
 
@@ -213,6 +215,69 @@
         sender == _espSw ? @"ESP" : sender == _aimSw ? @"Aimbot" :
         sender == _snapSw ? @"Snapline" : sender == _hpSw ? @"Health" : @"Name"]
         level:@"CFG"];
+}
+
+- (void)scanProcesses {
+    [self log:@"Scanning all processes..." level:@"INFO"];
+    
+    NSArray<NSDictionary *> *procs = [FFMemory listAllProcesses];
+    if (procs.count == 0) {
+        [self log:@"No processes found (check entitlements!)" level:@"ERR"];
+        return;
+    }
+    
+    [self log:[NSString stringWithFormat:@"Found %lu processes", (unsigned long)procs.count] level:@"OK"];
+    
+    // Sort by PID
+    NSArray *sorted = [procs sortedArrayUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
+        return [a[@"pid"] compare:b[@"pid"]];
+    }];
+    
+    // Show picker
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"Select Process"
+                                                                  message:[NSString stringWithFormat:@"%lu processes found", (unsigned long)sorted.count]
+                                                           preferredStyle:UIAlertControllerStyleAlert];
+    
+    // Add first 15 processes as actions (alert has limit)
+    NSInteger maxActions = MIN(15, (NSInteger)sorted.count);
+    for (NSInteger i = 0; i < maxActions; i++) {
+        NSDictionary *p = sorted[i];
+        NSString *title = [NSString stringWithFormat:@"[%d] %@", [p[@"pid"] intValue], p[@"name"]];
+        UIAlertAction *action = [UIAlertAction actionWithTitle:title style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+            [self selectProcess:[p[@"pid"] intValue]];
+        }];
+        [alert addAction:action];
+    }
+    
+    // Add "Find Free Fire" option
+    [alert addAction:[UIAlertAction actionWithTitle:@"🎯 Auto-Find Free Fire" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+        [self startScan];
+    }]];
+    
+    [alert addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
+    
+    [self presentViewController:alert animated:YES completion:nil];
+}
+
+- (void)selectProcess:(pid_t)pid {
+    [self log:[NSString stringWithFormat:@"Selected PID: %d", pid] level:@"INFO"];
+    
+    if (![[FFMemory shared] attachToPID:pid]) {
+        [self log:[NSString stringWithFormat:@"Failed to attach to PID %d (check entitlements!)", pid] level:@"ERR"];
+        return;
+    }
+    
+    [self log:[NSString stringWithFormat:@"Attached to PID %d", pid] level:@"OK"];
+    _pidLabel.text = [NSString stringWithFormat:@"PID: %d", pid];
+    
+    // Start cheat
+    [[FFCheat shared] start];
+    
+    if (!_timer) {
+        _timer = [NSTimer scheduledTimerWithTimeInterval:0.05 target:self selector:@selector(tick) userInfo:nil repeats:YES];
+    }
+    
+    [self log:@"Scanner running!" level:@"OK"];
 }
 
 - (void)startScan {

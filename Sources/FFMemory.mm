@@ -42,6 +42,39 @@
     return found;
 }
 
++ (NSArray<NSDictionary *> *)listAllProcesses {
+    int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_ALL, 0};
+    size_t len = 0;
+    if (sysctl(mib, 4, NULL, &len, NULL, 0) < 0) return @[];
+    
+    struct kinfo_proc *procs = (struct kinfo_proc *)malloc(len);
+    if (!procs) return @[];
+    if (sysctl(mib, 4, procs, &len, NULL, 0) < 0) { free(procs); return @[]; }
+    
+    int count = (int)(len / sizeof(struct kinfo_proc));
+    NSMutableArray *result = [NSMutableArray array];
+    
+    for (int i = 0; i < count; i++) {
+        pid_t pid = procs[i].kp_proc.p_pid;
+        const char *name = procs[i].kp_proc.p_comm;
+        if (pid <= 0) continue;
+        
+        // Skip kernel tasks
+        if (name[0] == 0) continue;
+        
+        NSString *nameStr = [NSString stringWithUTF8String:name];
+        if (!nameStr || nameStr.length == 0) continue;
+        
+        [result addObject:@{
+            @"pid": @(pid),
+            @"name": nameStr
+        }];
+    }
+    
+    free(procs);
+    return result;
+}
+
 - (BOOL)attachToPID:(pid_t)pid {
     if (_attached && _pid == pid) return YES;
     

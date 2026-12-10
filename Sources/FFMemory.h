@@ -11,6 +11,7 @@
 
 + (instancetype)shared;
 + (pid_t)findFreeFirePID;
++ (NSArray<NSDictionary *> *)listAllProcesses;
 
 - (BOOL)attachToPID:(pid_t)pid;
 - (void)detach;
