@@ -36,8 +36,8 @@ jobs:
             unzip \
             zip \
             xz-utils \
-            libtinfo5 \
-            libncurses5
+            libtinfo6 \
+            libncurses6
 
       # ============================================================
       # SETUP LDID (cần libplist-dev)
