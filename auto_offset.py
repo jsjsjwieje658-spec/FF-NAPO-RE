@@ -60,7 +60,7 @@ TARGETS = [
     # --- Unity internals ---
     ("OFF_GO_TRANSFORM",       r"GameObject",         r"m_Transform|transform",      r"\w+\s*\*"),
     ("OFF_TRANSFORM_POS",      r"Transform",          r"m_LocalPosition|localPosition", r"Vector3"),
-    ("OFF_TRANSFORM_ROT",      r"Transform",          m"m_LocalRotation|localRotation", r"Quaternion"),
+    ("OFF_TRANSFORM_ROT",      r"Transform",          r"m_LocalRotation|localRotation", r"Quaternion"),
     
     # --- String internal (IL2CPP String) ---
     ("OFF_STRING_LENGTH",      r"",                   r"",                           r""),  # fixed: 0x10
