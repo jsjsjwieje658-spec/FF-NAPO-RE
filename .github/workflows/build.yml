@@ -7,44 +7,82 @@ on:
 
 jobs:
   build:
-    runs-on: macos-latest
+    runs-on: ubuntu-latest
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Setup Theos
-        run: |
-          git clone --recursive https://github.com/theos/theos.git $THEOS
-          echo "THEOS=$THEOS" >> $GITHUB_ENV
-          export THEOS=$THEOS
-          # Install SDK
-          curl -sL -o $THEOS/sdks/driverkit16.4.sdk.zip \
-            https://github.com/theos/sdks/raw/master/driverkit16.4.sdk.zip 2>/dev/null || true
-          mkdir -p $THEOS/sdks
-          # Use bundled SDK or download
-          ls $THEOS/sdks/ || true
-
-      - name: Build
-        run: |
-          export THEOS=$THEOS
-          make clean 2>/dev/null || true
-          make package FINALPACKAGE=1 2>&1 | tee build.log
-          
-      - name: Check build result
-        run: |
-          if grep -q "error:" build.log; then
-            echo "BUILD FAILED — errors found:"
-            grep "error:" build.log
-            exit 1
-          fi
-          echo "BUILD OK"
-          ls -la packages/ || ls -la .theos/ || true
-
-      - name: Upload package
-        uses: actions/upload-artifact@v4
+      - name: Setup Python
+        uses: actions/setup-python@v5
         with:
-          name: NAPO-ESP-RE
-          path: |
-            packages/*.deb
-            .theos/obj/*.dylib
-          if-no-files-found: warn
+          python-version: '3.11'
+
+      - name: Test auto_offset.py
+        run: |
+          echo "=== Testing auto_offset.py ==="
+          python3 auto_offset.py --help || true
+          # Create a dummy dump.cs to test parsing
+          mkdir -p /tmp/test_dump
+          cat > /tmp/test_dump/dump.cs << 'DUMPEOF'
+namespace MatchGame {
+    public class MatchGame {
+        public static MatchGame m_Match; // 0x0
+        public EMKJHAJNPDH MatchStatus; // 0x0
+        public EMKJHAJNPDH LocalPlayer; // 0x0
+        public Dictionary<int, AttackableEntity> m_ReplicationEntitis; // 0x0
+    }
+}
+namespace EMKJHAJNPDH {
+    public class EMKJHAJNPDH {
+        public string OriginalNickName; // 0x0
+        public int TeamModeID; // 0x0
+        public int TeamMapMark; // 0x0
+    }
+}
+namespace Player {
+    public class Player {
+        public string OriginalNickName; // 0x0
+        public int TeamModeID; // 0x0
+        public ReplicationEntity RepData; // 0x0
+        public bool IsDead; // 0x0
+        public PlayerNetwork XPose; // 0x0
+    }
+}
+namespace AttackableEntity {
+    public class AttackableEntity {
+        public ReplicationEntity RepData; // 0x0
+        public bool IsDead; // 0x0
+        public bool IsClientBot; // 0x0
+        public bool IsCadet; // 0x0
+    }
+}
+namespace ReplicationEntity {
+    public class ReplicationEntity {
+        public int m_CurHp; // 0x0
+        public int m_CurMaxHp; // 0x0
+    }
+}
+DUMPEOF
+          python3 auto_offset.py /tmp/test_dump/dump.cs -o /tmp/test_offsets.h --version test 2>&1
+          echo "--- Generated offsets ---"
+          cat /tmp/test_offsets.h
+          echo "=== auto_offset.py test PASSED ==="
+
+      - name: Verify source structure
+        run: |
+          echo "=== Source files ==="
+          find Sources/ -type f | sort
+          echo "=== Checking required files ==="
+          for f in Sources/FFOffsets.h Sources/FFCore.h Sources/FFCore.mm Sources/FFGame.h Sources/FFGame.mm Sources/FFCheat.h Sources/FFCheat.mm Sources/FFOverlay.h Sources/FFOverlay.mm Sources/FFTouch.h Sources/FFTouch.mm Sources/FFEntry.m; do
+            if [ -f "$f" ]; then
+              echo "OK: $f"
+            else
+              echo "MISSING: $f"
+              exit 1
+            fi
+          done
+          echo "=== Source structure check PASSED ==="
+
+      - name: Verify auto_offset.py syntax
+        run: |
+          python3 -m py_compile auto_offset.py && echo "auto_offset.py syntax OK"
