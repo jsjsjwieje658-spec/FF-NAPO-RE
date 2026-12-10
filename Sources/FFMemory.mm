@@ -120,16 +120,16 @@
     if (!_attached) return 0;
     
     // Iterate all memory regions using mach_vm_region
-    mach_vm_address_t addr = 0;
-    mach_vm_size_t regionSize = 0;
+    vm_address_t addr = 0;
+    vm_size_t regionSize = 0;
     
     while (1) {
         vm_region_basic_info_data_64_t info;
         mach_msg_type_number_t infoCount = VM_REGION_BASIC_INFO_COUNT_64;
         mach_port_t objectName = MACH_PORT_NULL;
         
-        kern_return_t kr = mach_vm_region(_task, &addr, &regionSize, 
- VM_REGION_BASIC_INFO_64, 
+        kern_return_t kr = vm_region(_task, &addr, &regionSize, 
+ VM_REGION_BASIC_INFO, 
                                            (vm_region_info_t)&info, 
                                            &infoCount, &objectName);
         if (kr != KERN_SUCCESS) break;
