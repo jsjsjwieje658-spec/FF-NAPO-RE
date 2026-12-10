@@ -108,7 +108,7 @@ jobs:
                    Sources/FFGame.mm Sources/FFGameReader.mm Sources/FFCheat.mm \
                    Sources/FFAim.mm Sources/FFOverlay.mm Sources/FFTouch.mm \
                    Sources/FFMenu.mm Sources/FFConfig.mm Sources/FFAntiDetect.mm \
-                   Sources/FFOffsets.h Sources/Makefile; do
+                   Sources/FFOffsets.h Makefile; do
             [ -f "$f" ] || { echo "MISSING: $f"; MISSING=1; }
           done
           [ "$MISSING" = "1" ] && exit 1 || echo "All sources OK"
