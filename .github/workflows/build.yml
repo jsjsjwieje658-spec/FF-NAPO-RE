@@ -25,7 +25,6 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y \
             clang \
-            ldid \
             libssl-dev \
             libxml2-dev \
             pkg-config \
@@ -34,7 +33,8 @@ jobs:
             git \
             curl \
             unzip \
-            zip
+            zip \
+            libplist-utils
 
       # ============================================================
       # SETUP THEOS FOR LINUX
@@ -75,17 +75,23 @@ jobs:
       # ============================================================
       - name: Setup ldid
         run: |
-          # ldid should be installed via apt, but verify
-          which ldid && ldid || true
-          # If not available, build from source
-          if ! which ldid; then
-            cd /tmp
-            git clone https://github.com/ProcursusTeam/ldid.git
-            cd ldid
-            make -j$(nproc)
+          # Build ldid from source
+          cd /tmp
+          git clone https://github.com/ProcursusTeam/ldid.git
+          cd ldid
+          git submodule update --init --recursive
+          make -j$(nproc) LDFLAGS="-lssl -lcrypto" || \
+          make -j$(nproc) || true
+          if [ -f ldid ]; then
             sudo cp ldid /usr/local/bin/
+            echo "ldid installed"
+          else
+            echo "Building ldid failed, trying alternative..."
+            # Try alternative: download pre-built
+            curl -sL -o /usr/local/bin/ldid https://github.com/ProcursusTeam/ldid/releases/download/v2.3.1/ldid_linux_x86_64
+            chmod +x /usr/local/bin/ldid
           fi
-          ldid 2>&1 | head -3 || true
+          ldid 2>&1 | head -3 || echo "ldid check failed"
 
       # ============================================================
       # TEST AUTO_OFFSET
