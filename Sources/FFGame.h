@@ -11,7 +11,7 @@ typedef struct { float m[4][4]; } FFMatrix4x4;
 @property (nonatomic, assign) int index;
 @property (nonatomic, assign) int team;
 @property (nonatomic, assign) int hp, maxHp;
-@property (nonatomic, assign) BOOL alive, knocked, visible;
+@property (nonatomic, assign) BOOL alive, knocked, visible, isTeammate;
 @property (nonatomic, copy) NSString *name;
 @property (nonatomic, assign) FFVector3 worldPos, headPos, chestPos;
 @property (nonatomic, assign) CGPoint headScreen, feetScreen, center;
