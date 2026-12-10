@@ -74,9 +74,17 @@ jobs:
           export THEOS=$HOME/theos
           echo "THEOS=$THEOS" >> $GITHUB_ENV
           
-          # Fix library compatibility for toolchain
-          sudo ln -sf /usr/lib/x86_64-linux-gnu/libtinfo.so.6 /usr/lib/x86_64-linux-gnu/libtinfo.so.5 2>/dev/null || true
-          sudo ln -sf /usr/lib/x86_64-linux-gnu/libncurses.so.6 /usr/lib/x86_64-linux-gnu/libncurses.so.5 2>/dev/null || true
+          # Download libtinfo5 from Ubuntu 20.04 (toolchain needs it)
+          cd /tmp
+          curl -fsSL -o libtinfo5.deb "http://archive.ubuntu.com/ubuntu/pool/universe/n/ncurses/libtinfo5_6.2-0ubuntu2_amd64.deb" || \
+          curl -fsSL -o libtinfo5.deb "http://old-releases.ubuntu.com/ubuntu/pool/universe/n/ncurses/libtinfo5_6.2-0ubuntu2_amd64.deb" || true
+          
+          if [ -f libtinfo5.deb ]; then
+            dpkg-deb -x libtinfo5.deb /tmp/libtinfo5_extract
+            sudo cp /tmp/libtinfo5_extract/lib/x86_64-linux-gnu/libtinfo.so.5* /usr/lib/x86_64-linux-gnu/ 2>/dev/null || true
+            sudo ldconfig
+            echo "libtinfo5 installed"
+          fi
           
           # libxml2.so.2 compatibility
           for f in /usr/lib/x86_64-linux-gnu/libxml2.so.*; do
@@ -85,6 +93,7 @@ jobs:
               break
             fi
           done
+          sudo ldconfig
           
           # Clone Theos
           git clone --recursive https://github.com/theos/theos.git $THEOS
