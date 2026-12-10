@@ -1,5 +1,6 @@
 #import "FFMemory.h"
 #include <mach/mach.h>
+#include <mach/mach_vm.h>
 #include <dlfcn.h>
 #include <string.h>
 #include <stdio.h>
@@ -119,7 +120,7 @@
 - (uint64_t)findPattern:(const uint8_t *)pattern mask:(const char *)mask length:(size_t)len {
     if (!_attached) return 0;
     
-    // Iterate all memory regions using vm_region_64
+    // Iterate all memory regions using mach_vm_region
     mach_vm_address_t addr = 0;
     mach_vm_size_t regionSize = 0;
     
@@ -128,7 +129,10 @@
         mach_msg_type_number_t infoCount = VM_REGION_BASIC_INFO_COUNT_64;
         mach_port_t objectName = MACH_PORT_NULL;
         
-        kern_return_t kr = vm_region_64(_task, &addr, &regionSize, &info, &infoCount, &objectName);
+        kern_return_t kr = mach_vm_region(_task, &addr, &regionSize, 
+ VM_REGION_BASIC_INFO_64, 
+                                           (vm_region_info_t)&info, 
+                                           &infoCount, &objectName);
         if (kr != KERN_SUCCESS) break;
         
         // Only scan readable regions, skip huge ones
@@ -191,7 +195,7 @@
     
     // Build mask - need to find the pointer in code
     // This is simplified - in reality need to handle ADRP+ADD
-    return [self findPattern:ptrBytes mask:@"????????" length:8];
+    return [self findPattern:ptrBytes mask:"????????" length:8];
 }
 
 // ============================================================
