@@ -74,9 +74,17 @@ jobs:
           export THEOS=$HOME/theos
           echo "THEOS=$THEOS" >> $GITHUB_ENV
           
-          # Fix libtinfo.so.5 compatibility (toolchain needs ncurses5)
+          # Fix library compatibility for toolchain
           sudo ln -sf /usr/lib/x86_64-linux-gnu/libtinfo.so.6 /usr/lib/x86_64-linux-gnu/libtinfo.so.5 2>/dev/null || true
           sudo ln -sf /usr/lib/x86_64-linux-gnu/libncurses.so.6 /usr/lib/x86_64-linux-gnu/libncurses.so.5 2>/dev/null || true
+          
+          # libxml2.so.2 compatibility
+          for f in /usr/lib/x86_64-linux-gnu/libxml2.so.*; do
+            if [ -f "$f" ]; then
+              sudo ln -sf "$f" /usr/lib/x86_64-linux-gnu/libxml2.so.2 2>/dev/null || true
+              break
+            fi
+          done
           
           # Clone Theos
           git clone --recursive https://github.com/theos/theos.git $THEOS
