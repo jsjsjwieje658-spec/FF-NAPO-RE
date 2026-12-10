@@ -1,4 +1,5 @@
 #import "FFGameReader.h"
+#import "FFGame.h"
 #import "FFMemory.h"
 #import "FFCore.h"
 #import "FFOffsets.h"
@@ -25,7 +26,7 @@
     // Read team
     int32_t team = 0;
     [[FFMemory shared] read:addr + OFF_PLAYER_TEAM to:&team size:4];
-    self.teamId = team;
+    self.team = team;
     
     // Read HP from RepData
     uint64_t repData = 0;
@@ -41,7 +42,7 @@
     // Read flags
     uint8_t flags = 0;
     [[FFMemory shared] readU8:addr + OFF_PLAYER_IS_BOT to:&flags];
-    self.isBot = (flags != 0);
+    self.visible = (flags == 0);
     
     [[FFMemory shared] readU8:addr + OFF_PLAYER_IS_KNOCKED to:&flags];
     self.knocked = (flags != 0);
@@ -52,23 +53,23 @@
     
     // Head bone
     if ([[FFMemory shared] read:addr + OFF_BONE_HEAD to:boneData size:12]) {
-        self.headX = boneData[0];
-        self.headY = boneData[1];
-        self.headZ = boneData[2];
+        FFVector3 hp = self.headPos;
+        hp.x = boneData[0]; hp.y = boneData[1]; hp.z = boneData[2];
+        self.headPos = hp;
     }
     
     // Chest bone
     if ([[FFMemory shared] read:addr + OFF_BONE_CHEST to:boneData size:12]) {
-        self.chestX = boneData[0];
-        self.chestY = boneData[1];
-        self.chestZ = boneData[2];
+        FFVector3 cp = self.chestPos;
+        cp.x = boneData[0]; cp.y = boneData[1]; cp.z = boneData[2];
+        self.chestPos = cp;
     }
     
     // Body bone (feet)
     if ([[FFMemory shared] read:addr + OFF_BONE_BODY to:boneData size:12]) {
-        self.bodyX = boneData[0];
-        self.bodyY = boneData[1];
-        self.bodyZ = boneData[2];
+        FFVector3 wp = self.worldPos;
+        wp.x = boneData[0]; wp.y = boneData[1]; wp.z = boneData[2];
+        self.worldPos = wp;
         self.feetScreenX = boneData[0]; // temp, will convert later
         self.feetScreenY = boneData[1];
     }
@@ -78,19 +79,19 @@
     if (!matrix) return;
     
     // Head → screen
-    float cw = self.headX * matrix[3] + self.headY * matrix[7] + self.headZ * matrix[11] + matrix[15];
+    float cw = self.headPos.x * matrix[3] + self.headPos.y * matrix[7] + self.headPos.z * matrix[11] + matrix[15];
     if (cw > 0.001f) {
-        float cx = self.headX * matrix[0] + self.headY * matrix[4] + self.headZ * matrix[8]  + matrix[12];
-        float cy = self.headX * matrix[1] + self.headY * matrix[5] + self.headZ * matrix[9]  + matrix[13];
+        float cx = self.headPos.x * matrix[0] + self.headPos.y * matrix[4] + self.headPos.z * matrix[8]  + matrix[12];
+        float cy = self.headPos.x * matrix[1] + self.headPos.y * matrix[5] + self.headPos.z * matrix[9]  + matrix[13];
         self.headScreenX = (cx / cw + 1.0f) * 0.5f * sw;
         self.headScreenY = (1.0f - cy / cw) * 0.5f * sh;
     }
     
     // Feet → screen
-    cw = self.bodyX * matrix[3] + self.bodyY * matrix[7] + self.bodyZ * matrix[11] + matrix[15];
+    cw = self.worldPos.x * matrix[3] + self.worldPos.y * matrix[7] + self.worldPos.z * matrix[11] + matrix[15];
     if (cw > 0.001f) {
-        float cx = self.bodyX * matrix[0] + self.bodyY * matrix[4] + self.bodyZ * matrix[8]  + matrix[12];
-        float cy = self.bodyX * matrix[1] + self.bodyY * matrix[5] + self.bodyZ * matrix[9]  + matrix[13];
+        float cx = self.worldPos.x * matrix[0] + self.worldPos.y * matrix[4] + self.worldPos.z * matrix[8]  + matrix[12];
+        float cy = self.worldPos.x * matrix[1] + self.worldPos.y * matrix[5] + self.worldPos.z * matrix[9]  + matrix[13];
         self.feetScreenX = (cx / cw + 1.0f) * 0.5f * sw;
         self.feetScreenY = (1.0f - cy / cw) * 0.5f * sh;
     }
@@ -99,7 +100,7 @@
     self.screenHeight = fabsf(self.feetScreenY - self.headScreenY);
     
     // Calculate distance
-    float dx = self.headX, dy = self.headY, dz = self.headZ;
+    float dx = self.headPos.x, dy = self.headPos.y, dz = self.headPos.z;
     // Need local player pos for distance - simplified
     self.distance = sqrtf(dx * dx + dy * dy + dz * dz);
 }
@@ -176,7 +177,7 @@
             FFPlayer *p = [FFPlayer new];
             [p updateFromAddress:entityAddr];
             if (p.alive && p.address != _localPlayer) {
-                p.isTeammate = (p.teamId == [self localTeamId]);
+                p.visible = (p.team == [self localTeamId]);
                 [players addObject:p];
             }
         }
