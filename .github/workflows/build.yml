@@ -140,14 +140,47 @@ jobs:
           
           file "$SRC_BINARY"
           
-          # Build IPA
+          # Build proper IPA structure for TrollStore
           mkdir -p IPA/Payload
           cp -r "$APP" IPA/Payload/
           
-          BINARY="IPA/Payload/$APP_NAME/$APP_NAME"
-          ldid -S "$BINARY" 2>/dev/null || true
+          APP_BUNDLE="IPA/Payload/$APP_NAME.app"
+          BINARY="$APP_BUNDLE/$APP_NAME"
+          
+          # 1. Copy Info.plist into .app
+          if [ -f "Info.plist" ]; then
+            cp Info.plist "$APP_BUNDLE/Info.plist"
+            echo "Copied Info.plist"
+          else
+            echo "ERROR: Info.plist not found"
+            exit 1
+          fi
+          
+          # 2. Create _CodeSignature/CodeResources
+          mkdir -p "$APP_BUNDLE/_CodeSignature"
+          cat > "$APP_BUNDLE/_CodeSignature/CodeResources" << 'CRE'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>files</key>
+            <dict/>
+            <key>files2</key>
+            <dict/>
+          </dict>
+          </plist>
+          CRE
+          echo "Created _CodeSignature/CodeResources"
+          
+          # 3. Sign binary with ldid (ad-hoc signature for TrollStore)
+          ldid -S "$BINARY"
           echo "Signed: $BINARY"
           
+          # 4. Verify Info.plist in IPA
+          echo "=== IPA structure ==="
+          ls -la "$APP_BUNDLE/"
+          
+          # 5. Create IPA
           cd IPA
           zip -qr ../NAPO-ESP-RE.ipa Payload
           cd ..
@@ -162,11 +195,21 @@ jobs:
           SIZE=$(stat -c%s NAPO-ESP-RE.ipa)
           echo "IPA size: $SIZE bytes"
           
-          # Verify IPA content
-          unzip -l NAPO-ESP-RE.ipa | head -20
+          # Verify IPA structure for TrollStore
+          echo "=== IPA contents ==="
+          unzip -l NAPO-ESP-RE.ipa
           
-          # Check binary inside
-          unzip -p NAPO-ESP-RE.ipa "Payload/*.app/*" 2>/dev/null | head -c 100 | xxd | head -5 || true
+          # Verify Info.plist present
+          echo "=== Checking Info.plist ==="
+          unzip -p NAPO-ESP-RE.ipa "Payload/*.app/Info.plist" 2>/dev/null | head -5 || { echo "ERROR: No Info.plist in IPA!"; exit 1; }
+          
+          # Verify binary
+          echo "=== Checking binary ==="
+          unzip -p NAPO-ESP-RE.ipa "Payload/*.app/NAPOESP" 2>/dev/null | head -c 4 | xxd || { echo "ERROR: No binary!"; exit 1; }
+          
+          # Verify _CodeSignature
+          echo "=== Checking _CodeSignature ==="
+          unzip -l NAPO-ESP-RE.ipa | grep -c "_CodeSignature" || echo "WARNING: No _CodeSignature"
 
       - name: Upload IPA
         uses: actions/upload-artifact@v4
