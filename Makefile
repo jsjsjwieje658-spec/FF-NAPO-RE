@@ -3,7 +3,7 @@ export ARCHS = arm64
 
 include $(THEOS)/makefiles/common.mk
 
-TWEAK_NAME = NAPOESP
+APPLICATION_NAME = NAPOESP
 
 NAPOESP_FILES = \
     Sources/FFEntry.m \
@@ -23,4 +23,11 @@ NAPOESP_CFLAGS = -fobjc-arc -Wno-deprecated-declarations -Wno-unused-variable -W
 NAPOESP_FRAMEWORKS = Foundation UIKit CoreGraphics CoreText QuartzCore IOKit
 NAPOESP_LIBRARIES = substrate
 
-include $(THEOS_MAKE_PATH)/tweak.mk
+NAPOESP_INSTALL_PATH = /Applications
+NAPOESP_BUNDLE_NAME = NAPOESP
+NAPOESP_BUNDLE_IDENTIFIER = com.napo.esp.re
+
+include $(THEOS_MAKE_PATH)/application.mk
+
+after-install::
+	install.exec "killall -9 NAPOESP || true"
