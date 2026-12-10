@@ -1,6 +1,5 @@
 #import "FFMemory.h"
 #include <mach/mach.h>
-#include <mach/mach_vm.h>
 #include <dlfcn.h>
 #include <string.h>
 #include <stdio.h>
@@ -151,7 +150,7 @@
                             }
                         }
                         if (match) {
-                            uint64_t result = addr + i;
+                            uint64_t result = (uint64_t)addr + i;
                             free(buf);
                             return result;
                         }
