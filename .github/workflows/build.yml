@@ -118,16 +118,21 @@ jobs:
           
           if [ "$TOOLCHAIN_OK" = "0" ]; then
             echo "Toolchain download failed, trying alternative..."
-            # Try theos default toolchain setup
             $THEOS/bin/install-toolchain 2>/dev/null || true
           fi
           
-          # Check what we have
-          echo "=== Theos structure ==="
-          ls -la $THEOS/
-          echo "=== Toolchain ==="
-          ls -la $THEOS/toolchain/ 2>/dev/null || echo "No toolchain dir"
-          find $THEOS/toolchain -name "clang*" 2>/dev/null | head -5 || echo "No clang found"
+          # Create symlink for Theos expected path: toolchain/linux/iphone
+          mkdir -p $THEOS/toolchain/linux
+          if [ -d "$THEOS/toolchain/ios-arm64e-clang-toolchain" ]; then
+            ln -sf $THEOS/toolchain/ios-arm64e-clang-toolchain $THEOS/toolchain/linux/iphone
+            echo "Symlink created: toolchain/linux/iphone -> ios-arm64e-clang-toolchain"
+          fi
+          
+          # Verify
+          echo "=== Toolchain check ==="
+          ls -la $THEOS/toolchain/linux/iphone/bin/clang 2>/dev/null || echo "clang not found at expected path"
+          $THEOS/toolchain/linux/iphone/bin/clang --version 2>/dev/null | head -1 || echo "clang not executable"
+          
           echo "=== SDKs ==="
           ls -la $THEOS/sdks/ 2>/dev/null || echo "No SDKs"
 
