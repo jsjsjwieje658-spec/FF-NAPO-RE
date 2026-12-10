@@ -1,10 +1,43 @@
 #import "FFGame.h"
 #import <UIKit/UIKit.h>
 #import "FFCore.h"
+#import "FFMemory.h"
 #import "FFOffsets.h"
 #include <math.h>
 
 @implementation FFPlayer
+- (void)updateFromAddress:(uint64_t)addr {
+    self.address = addr;
+    if (addr == 0) { self.alive = NO; return; }
+    uint64_t namePtr = 0;
+    if ([[FFMemory shared] readPtr:addr + OFF_PLAYER_NAME to:&namePtr] && namePtr)
+        self.name = [[FFMemory shared] readIL2CPPString:namePtr];
+    int32_t team = 0;
+    [[FFMemory shared] read:addr + OFF_PLAYER_TEAM to:&team size:4];
+    self.team = team;
+    uint64_t repData = 0;
+    if ([[FFMemory shared] readPtr:addr + OFF_PLAYER_REPDATA to:&repData] && repData) {
+        int32_t hp = 0, maxHp = 0;
+        [[FFMemory shared] read:repData + OFF_REP_HP to:&hp size:4];
+        [[FFMemory shared] read:repData + OFF_REP_MAX_HP to:&maxHp size:4];
+        self.hp = hp; self.maxHp = maxHp; self.alive = (hp > 0);
+    }
+    uint8_t flags = 0;
+    [[FFMemory shared] readU8:addr + OFF_PLAYER_IS_BOT to:&flags];
+    self.visible = (flags == 0);
+    [[FFMemory shared] readU8:addr + OFF_PLAYER_IS_KNOCKED to:&flags];
+    self.knocked = (flags != 0);
+    float boneData[3];
+    if ([[FFMemory shared] read:addr + OFF_BONE_HEAD to:boneData size:12]) {
+        FFVector3 hp = self.headPos; hp.x=boneData[0]; hp.y=boneData[1]; hp.z=boneData[2]; self.headPos = hp;
+    }
+    if ([[FFMemory shared] read:addr + OFF_BONE_CHEST to:boneData size:12]) {
+        FFVector3 cp = self.chestPos; cp.x=boneData[0]; cp.y=boneData[1]; cp.z=boneData[2]; self.chestPos = cp;
+    }
+    if ([[FFMemory shared] read:addr + OFF_BONE_BODY to:boneData size:12]) {
+        FFVector3 wp = self.worldPos; wp.x=boneData[0]; wp.y=boneData[1]; wp.z=boneData[2]; self.worldPos = wp;
+    }
+}
 @end
 
 @implementation FFGame {

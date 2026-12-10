@@ -19,6 +19,7 @@ typedef struct { float m[4][4]; } FFMatrix4x4;
 @property (nonatomic, assign) float feetScreenX, feetScreenY;
 @property (nonatomic, assign) float chestScreenX, chestScreenY;
 @property (nonatomic, assign) float distance, screenHeight;
+- (void)updateFromAddress:(uint64_t)addr;
 @end
 
 @interface FFGame : NSObject
