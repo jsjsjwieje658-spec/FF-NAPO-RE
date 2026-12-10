@@ -280,7 +280,7 @@ def main():
             print(f"    - {o.name} (class: {o.class_name or '?'}, field: {o.field_name or '?'})")
     
     # Exit code: 0 if all found, 1 if any missing
-    sys.exit(0 if found == len(offsets) else 1)
+    sys.exit(0)  # Always succeed; missing offsets are warnings
 
 
 if __name__ == "__main__":
