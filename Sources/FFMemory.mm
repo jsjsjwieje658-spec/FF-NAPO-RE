@@ -119,49 +119,44 @@
 - (uint64_t)findPattern:(const uint8_t *)pattern mask:(const char *)mask length:(size_t)len {
     if (!_attached) return 0;
     
-    // Get task info to find memory regions
-    task_vm_info_data_t vmInfo;
-    mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
-    kern_return_t kr = task_info(_task, TASK_VM_INFO, (task_info_t)&vmInfo, &count);
-    if (kr != KERN_SUCCESS) return 0;
+    // Iterate all memory regions using vm_region_64
+    mach_vm_address_t addr = 0;
+    mach_vm_size_t regionSize = 0;
     
-    // Scan all regions
-    for (mach_vm_address_t addr = 0; addr < vmInfo.virtual_address_limit; ) {
+    while (1) {
         vm_region_basic_info_data_64_t info;
         mach_msg_type_number_t infoCount = VM_REGION_BASIC_INFO_COUNT_64;
         mach_port_t objectName = MACH_PORT_NULL;
         
-        kr = vm_region_64(_task, &addr, &vmInfo.region_size, &info, &infoCount, &objectName);
+        kern_return_t kr = vm_region_64(_task, &addr, &regionSize, &info, &infoCount, &objectName);
         if (kr != KERN_SUCCESS) break;
         
-        // Only read readable regions
-        if (info.protection & VM_PROT_READ) {
-            size_t regionSize = (size_t)vmInfo.region_size;
-            if (regionSize > 0 && regionSize < 100 * 1024 * 1024) { // max 100MB per region
-                uint8_t *buf = (uint8_t *)malloc(regionSize);
-                if (buf) {
-                    vm_size_t outSize = 0;
-                    if (vm_read_overwrite(_task, addr, regionSize, (vm_address_t)buf, &outSize) == KERN_SUCCESS) {
-                        // Search pattern
-                        for (size_t i = 0; i + len <= outSize; i++) {
-                            BOOL match = YES;
-                            for (size_t j = 0; j < len; j++) {
-                                if (mask[j] != '?' && buf[i + j] != pattern[j]) {
-                                    match = NO;
-                                    break;
-                                }
-                            }
-                            if (match) {
-                                free(buf);
-                                return addr + i;
+        // Only scan readable regions, skip huge ones
+        if ((info.protection & VM_PROT_READ) && regionSize > 0 && regionSize < 50 * 1024 * 1024) {
+            uint8_t *buf = (uint8_t *)malloc(regionSize);
+            if (buf) {
+                vm_size_t outSize = 0;
+                if (vm_read_overwrite(_task, addr, regionSize, (vm_address_t)buf, &outSize) == KERN_SUCCESS) {
+                    // Search pattern
+                    for (size_t i = 0; i + len <= outSize; i++) {
+                        BOOL match = YES;
+                        for (size_t j = 0; j < len; j++) {
+                            if (mask[j] != '?' && buf[i + j] != pattern[j]) {
+                                match = NO;
+                                break;
                             }
                         }
+                        if (match) {
+                            uint64_t result = addr + i;
+                            free(buf);
+                            return result;
+                        }
                     }
-                    free(buf);
                 }
+                free(buf);
             }
         }
-        addr += vmInfo.region_size;
+        addr += regionSize;
     }
     return 0;
 }
@@ -169,7 +164,14 @@
 - (uint64_t)findString:(const char *)str {
     if (!_attached || !str) return 0;
     size_t len = strlen(str);
-    return [self findPattern:(const uint8_t *)str mask:(const char *)[@"" stringByPaddingToLength:len withString:@"?" startingAtIndex:0].UTF8String length:len];
+    // Build mask of all '?'
+    char *mask = (char *)malloc(len + 1);
+    if (!mask) return 0;
+    memset(mask, '?', len);
+    mask[len] = 0;
+    uint64_t result = [self findPattern:(const uint8_t *)str mask:mask length:len];
+    free(mask);
+    return result;
 }
 
 - (uint64_t)findStringRef:(const char *)str {
