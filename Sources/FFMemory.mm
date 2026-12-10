@@ -119,48 +119,51 @@
 - (uint64_t)findPattern:(const uint8_t *)pattern mask:(const char *)mask length:(size_t)len {
     if (!_attached) return 0;
     
-    // Iterate all memory regions using mach_vm_region
-    vm_address_t addr = 0;
-    vm_size_t regionSize = 0;
+    // Get memory info via task_info
+    task_vm_info_data_t vmInfo;
+    mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
+    kern_return_t kr = task_info(_task, TASK_VM_INFO, (task_info_t)&vmInfo, &count);
+    if (kr != KERN_SUCCESS) {
+        NSLog(@"[FFMemory] task_info failed: %d", kr);
+        return 0;
+    }
     
-    while (1) {
-        vm_region_basic_info_data_64_t info;
-        mach_msg_type_number_t infoCount = VM_REGION_BASIC_INFO_COUNT_64;
-        mach_port_t objectName = MACH_PORT_NULL;
+    // Scan from minimum address to maximum address
+    // Use reasonable range - iOS arm64 userspace
+    mach_vm_address_t startAddr = 0x100000000ULL; // typical iOS app base
+    mach_vm_address_t endAddr = vmInfo.phys_footprint ? (startAddr + 0x400000000ULL) : (startAddr + 0x100000000ULL);
+    
+    // Actually, let's try to find regions using task_info with TASK_REGION_INFO
+    // Or just scan in chunks
+    
+    size_t chunkSize = 1024 * 1024; // 1MB chunks
+    uint8_t *buf = (uint8_t *)malloc(chunkSize);
+    if (!buf) return 0;
+    
+    for (mach_vm_address_t addr = startAddr; addr < endAddr; addr += chunkSize) {
+        vm_size_t outSize = 0;
+        if (vm_read_overwrite(_task, addr, chunkSize, (vm_address_t)buf, &outSize) != KERN_SUCCESS) {
+            continue; // region not readable, skip
+        }
         
-        kern_return_t kr = vm_region(_task, &addr, &regionSize, 
- VM_REGION_BASIC_INFO, 
-                                           (vm_region_info_t)&info, 
-                                           &infoCount, &objectName);
-        if (kr != KERN_SUCCESS) break;
-        
-        // Only scan readable regions, skip huge ones
-        if ((info.protection & VM_PROT_READ) && regionSize > 0 && regionSize < 50 * 1024 * 1024) {
-            uint8_t *buf = (uint8_t *)malloc(regionSize);
-            if (buf) {
-                vm_size_t outSize = 0;
-                if (vm_read_overwrite(_task, addr, regionSize, (vm_address_t)buf, &outSize) == KERN_SUCCESS) {
-                    // Search pattern
-                    for (size_t i = 0; i + len <= outSize; i++) {
-                        BOOL match = YES;
-                        for (size_t j = 0; j < len; j++) {
-                            if (mask[j] != '?' && buf[i + j] != pattern[j]) {
-                                match = NO;
-                                break;
-                            }
-                        }
-                        if (match) {
-                            uint64_t result = (uint64_t)addr + i;
-                            free(buf);
-                            return result;
-                        }
-                    }
+        // Search pattern in this chunk
+        for (size_t i = 0; i + len <= outSize; i++) {
+            BOOL match = YES;
+            for (size_t j = 0; j < len; j++) {
+                if (mask[j] != '?' && buf[i + j] != pattern[j]) {
+                    match = NO;
+                    break;
                 }
+            }
+            if (match) {
+                uint64_t result = (uint64_t)(addr + i);
                 free(buf);
+                return result;
             }
         }
-        addr += regionSize;
     }
+    
+    free(buf);
     return 0;
 }
 
