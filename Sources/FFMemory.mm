@@ -99,6 +99,100 @@
 - (BOOL)attached { return _attached; }
 
 // ============================================================
+// PATTERN SCANNING — external memory scan
+// ============================================================
+
+- (uint64_t)findPatternInModule:(const char *)moduleName pattern:(const uint8_t *)pattern mask:(const char *)mask length:(size_t)len {
+    if (!_attached || !moduleName) return 0;
+    
+    // Get process info to find module
+    struct kinfo_proc proc;
+    size_t size = sizeof(proc);
+    int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_PID, _pid};
+    if (sysctl(mib, 4, &proc, &size, NULL, 0) < 0) return 0;
+    
+    // For simplicity, scan all memory - module filtering would need dyld info
+    // In production, would parse dyld image list
+    return [self findPattern:pattern mask:mask length:len];
+}
+
+- (uint64_t)findPattern:(const uint8_t *)pattern mask:(const char *)mask length:(size_t)len {
+    if (!_attached) return 0;
+    
+    // Get task info to find memory regions
+    task_vm_info_data_t vmInfo;
+    mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
+    kern_return_t kr = task_info(_task, TASK_VM_INFO, (task_info_t)&vmInfo, &count);
+    if (kr != KERN_SUCCESS) return 0;
+    
+    // Scan all regions
+    for (mach_vm_address_t addr = 0; addr < vmInfo.virtual_address_limit; ) {
+        vm_region_basic_info_data_64_t info;
+        mach_msg_type_number_t infoCount = VM_REGION_BASIC_INFO_COUNT_64;
+        mach_port_t objectName = MACH_PORT_NULL;
+        
+        kr = vm_region_64(_task, &addr, &vmInfo.region_size, &info, &infoCount, &objectName);
+        if (kr != KERN_SUCCESS) break;
+        
+        // Only read readable regions
+        if (info.protection & VM_PROT_READ) {
+            size_t regionSize = (size_t)vmInfo.region_size;
+            if (regionSize > 0 && regionSize < 100 * 1024 * 1024) { // max 100MB per region
+                uint8_t *buf = (uint8_t *)malloc(regionSize);
+                if (buf) {
+                    vm_size_t outSize = 0;
+                    if (vm_read_overwrite(_task, addr, regionSize, (vm_address_t)buf, &outSize) == KERN_SUCCESS) {
+                        // Search pattern
+                        for (size_t i = 0; i + len <= outSize; i++) {
+                            BOOL match = YES;
+                            for (size_t j = 0; j < len; j++) {
+                                if (mask[j] != '?' && buf[i + j] != pattern[j]) {
+                                    match = NO;
+                                    break;
+                                }
+                            }
+                            if (match) {
+                                free(buf);
+                                return addr + i;
+                            }
+                        }
+                    }
+                    free(buf);
+                }
+            }
+        }
+        addr += vmInfo.region_size;
+    }
+    return 0;
+}
+
+- (uint64_t)findString:(const char *)str {
+    if (!_attached || !str) return 0;
+    size_t len = strlen(str);
+    return [self findPattern:(const uint8_t *)str mask:(const char *)[@"" stringByPaddingToLength:len withString:@"?" startingAtIndex:0].UTF8String length:len];
+}
+
+- (uint64_t)findStringRef:(const char *)str {
+    if (!_attached || !str) return 0;
+    size_t strLen = strlen(str);
+    
+    // First find the string itself
+    uint64_t strAddr = [self findString:str];
+    if (!strAddr) return 0;
+    
+    // Then find pointers to it (ADRP+ADD pattern or direct pointer)
+    // For simplicity, search for the address as a 64-bit value
+    uint8_t ptrBytes[8];
+    for (int i = 0; i < 8; i++) {
+        ptrBytes[i] = (strAddr >> (i * 8)) & 0xFF;
+    }
+    
+    // Build mask - need to find the pointer in code
+    // This is simplified - in reality need to handle ADRP+ADD
+    return [self findPattern:ptrBytes mask:@"????????" length:8];
+}
+
+// ============================================================
 // READ — dùng vm_read_overwrite (không cần mach_vm)
 // ============================================================
 

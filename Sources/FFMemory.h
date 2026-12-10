@@ -13,6 +13,12 @@
 + (pid_t)findFreeFirePID;
 + (NSArray<NSDictionary *> *)listAllProcesses;
 
+// Pattern scanning
+- (uint64_t)findPattern:(const uint8_t *)pattern mask:(const char *)mask length:(size_t)len;
+- (uint64_t)findPatternInModule:(const char *)moduleName pattern:(const uint8_t *)pattern mask:(const char *)mask length:(size_t)len;
+- (uint64_t)findString:(const char *)str;
+- (uint64_t)findStringRef:(const char *)str;
+
 - (BOOL)attachToPID:(pid_t)pid;
 - (void)detach;
 @property (nonatomic, readonly) task_t targetTask;
