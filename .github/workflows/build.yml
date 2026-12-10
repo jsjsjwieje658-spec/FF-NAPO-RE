@@ -27,6 +27,8 @@ jobs:
             clang \
             libplist-dev \
             libssl-dev \
+            libxml2 \
+            libxml2-dev \
             pkg-config \
             build-essential \
             perl \
@@ -40,6 +42,8 @@ jobs:
                 sudo apt-get install -y libplist-dev || true && \
                 sudo apt-get install -y build-essential || true && \
                 sudo apt-get install -y libssl-dev || true && \
+                sudo apt-get install -y libxml2 || true && \
+                sudo apt-get install -y libxml2-dev || true && \
                 sudo apt-get install -y pkg-config || true && \
                 sudo apt-get install -y perl || true && \
                 sudo apt-get install -y xz-utils || true)
