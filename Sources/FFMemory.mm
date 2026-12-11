@@ -1,26 +1,11 @@
 #import "FFMemory.h"
 #include <mach/mach.h>
 #include <dlfcn.h>
-#include <mach-o/dyld.h>
 #include <string.h>
 #include <stdio.h>
 #include <sys/types.h>
 #include <sys/sysctl.h>
 
-
-// Forward declarations for dyld structs (iOS SDK doesn't export them)
-struct dyld_image_info_local {
-    const struct mach_header *imageLoadAddress;
-    const char *imageFilePath;
-    uintptr_t imageFileModDate;
-};
-
-struct dyld_all_image_infos_local {
-    uint32_t version;
-    uint32_t infoArrayCount;
-    const struct dyld_image_info_local *infoArray;
-    // ... rest not needed
-};
 
 @implementation FFMemory {
     task_t _task;
@@ -135,26 +120,22 @@ struct dyld_all_image_infos_local {
 - (uint64_t)findPattern:(const uint8_t *)pattern mask:(const char *)mask length:(size_t)len {
     if (!_attached) return 0;
     
-    // TARGETED SCAN: only scan GameAssembly.dylib region
-    // Get module base from dyld image list
-    uint64_t gameBase = [self findGameAssemblyBase];
-    if (!gameBase) {
-        NSLog(@"[FFMemory] No GameAssembly base found");
-        return 0;
-    }
+    // Scan iOS arm64 userspace range where GameAssembly.dylib lives
+    // Typical range: 0x100000000 - 0x400000000 (with ASLR)
+    uint64_t scanStart = 0x100000000ULL;
+    uint64_t scanEnd = 0x400000000ULL;
     
-    // Only scan ~50MB around GameAssembly (typical size)
-    uint64_t scanStart = gameBase;
-    uint64_t scanEnd = gameBase + 50 * 1024 * 1024;
-    
-    size_t chunkSize = 64 * 1024; // 64KB chunks (smaller = less detectable)
+    size_t chunkSize = 64 * 1024; // 64KB chunks
     uint8_t *buf = (uint8_t *)malloc(chunkSize);
     if (!buf) return 0;
     
+    NSLog(@"[FFMemory] Scanning 0x%llX - 0x%llX for pattern...", scanStart, scanEnd);
+    
+    int scannedMB = 0;
     for (uint64_t addr = scanStart; addr < scanEnd; addr += chunkSize) {
         vm_size_t outSize = 0;
         if (vm_read_overwrite(_task, addr, chunkSize, (vm_address_t)buf, &outSize) != KERN_SUCCESS) {
-            continue;
+            continue; // region not readable
         }
         
         for (size_t i = 0; i + len <= outSize; i++) {
@@ -167,86 +148,24 @@ struct dyld_all_image_infos_local {
             }
             if (match) {
                 uint64_t result = addr + i;
+                NSLog(@"[FFMemory] Found pattern at 0x%llX", result);
                 free(buf);
                 return result;
             }
         }
         
-        // Small delay to avoid detection
-        usleep(1000); // 1ms per64KB chunk
+        // Progress log every 64MB
+        scannedMB++;
+        if (scannedMB % 1024 == 0) {
+            NSLog(@"[FFMemory] Scanned %d MB...", scannedMB);
+        }
+        
+        usleep(500); // 0.5ms delay per64KB
     }
     
+    NSLog(@"[FFMemory] Pattern not found in range");
     free(buf);
     return 0;
-}
-
-- (uint64_t)findGameAssemblyBase {
-    // Use task_info to get dyld image info
-    // This is much less detectable than scanning all memory
-    
-    task_dyld_info_data_t dyldInfo;
-    mach_msg_type_number_t count = TASK_DYLD_INFO_COUNT;
-    
-    kern_return_t kr = task_info(_task, TASK_DYLD_INFO, (task_info_t)&dyldInfo, &count);
-    if (kr != KERN_SUCCESS) {
-        NSLog(@"[FFMemory] task_info DYLD failed: %d", kr);
-        return 0;
-    }
-    
-    // Read dyld image list
-    struct dyld_all_image_infos_local *imageInfos = (struct dyld_all_image_infos_local *)malloc(sizeof(struct dyld_all_image_infos_local));
-    if (!imageInfos) return 0;
-    
-    vm_size_t outSize = 0;
-    if (vm_read_overwrite(_task, dyldInfo.all_image_info_addr, 
-                          sizeof(struct dyld_all_image_infos_local), 
-                          (vm_address_t)imageInfos, &outSize) != KERN_SUCCESS) {
-        free(imageInfos);
-        return 0;
-    }
-    
-    uint64_t gameBase = 0;
-    
-    // Read image list
-    uint32_t infoCount = imageInfos->infoArrayCount;
-    if (infoCount > 1000) { // sanity check
-        free(imageInfos);
-        return 0;
-    }
-    
-    struct dyld_image_info_local *imageArray = (struct dyld_image_info_local *)malloc(infoCount * sizeof(struct dyld_image_info_local));
-    if (!imageArray) {
-        free(imageInfos);
-        return 0;
-    }
-    
-    if (vm_read_overwrite(_task, (vm_address_t)imageInfos->infoArray,
-                          infoCount * sizeof(struct dyld_image_info_local),
-                          (vm_address_t)imageArray, &outSize) != KERN_SUCCESS) {
-        free(imageArray);
-        free(imageInfos);
-        return 0;
-    }
-    
-    // Find GameAssembly.dylib
-    for (uint32_t i = 0; i < infoCount; i++) {
-        // Read image path
-        char pathBuf[256] = {0};
-        vm_size_t pathSize = 0;
-        if (vm_read_overwrite(_task, (vm_address_t)imageArray[i].imageFilePath,
-                              255, (vm_address_t)pathBuf, &pathSize) == KERN_SUCCESS) {
-            if (strstr(pathBuf, "GameAssembly")) {
-                gameBase = (uint64_t)imageArray[i].imageLoadAddress;
-                NSLog(@"[FFMemory] Found GameAssembly at: 0x%llX", gameBase);
-                break;
-            }
-        }
-    }
-    
-    free(imageArray);
-    free(imageInfos);
-    
-    return gameBase;
 }
 
 - (uint64_t)findString:(const char *)str {
