@@ -1,287 +1,172 @@
 #!/usr/bin/env python3
-"""
-auto_offset.py — Tự tìm offsets từ dump.cs (Il2CppDumper output)
-Khi FF update: chỉ cần dump.cs mới → chạy script → GameOffsets.h tự cập nhật.
-
-Usage:
-    python3 auto_offset.py dump.cs
-    python3 auto_offset.py dump.cs -o Sources/FFOffsets.h
-    python3 auto_offset.py dump.cs --json offsets.json
-"""
-
+"""Auto-update FFOffsets.h from Il2CppDumper dump.cs"""
 import re
 import sys
-import json
-import argparse
-from pathlib import Path
-from dataclasses import dataclass, field, asdict
-from typing import Optional
+import os
 
-# ============================================================
-# TARGET FIELDS — tìm trong dump.cs theo pattern
-# ============================================================
-# Mỗi entry: (tên_offset, class_pattern, field_pattern, type_hint)
-# class_pattern: regex match tên class
-# field_pattern: regex match tên field
-
-TARGETS = [
-    # --- Match / Game State ---
-    ("OFF_CURRENT_MATCH",      r"MatchGame",          r"m_Match",                    r"\w+\s*\*"),
-    ("OFF_ENTITY_DICT",        r"MatchGame",          r"m_ReplicationEntitis",       r"\w+\s*\*"),
-    ("OFF_MATCH_STATUS",       r"EMKJHAJNPDH|MatchStatus", r"MAOHIOEAMEA|MatchStatus", r"\w+"),
-    ("OFF_LOCAL_PLAYER",       r"EMKJHAJNPDH|LocalPlayer", r"PDBGEOANOEP|LocalPlayer", r"\w+\s*\*"),
+def parse_dump_cs(dump_path):
+    """Parse dump.cs and extract key offsets"""
+    offsets = {}
     
-    # --- Player class fields ---
-    ("OFF_PLAYER_NAME",        r"Player\b",           r"OriginalNickName",           r"String"),
-    ("OFF_PLAYER_TEAM",        r"Player\b",           r"TeamModeID",                 r"uint"),
-    ("OFF_PLAYER_SPEED",       r"Player\b",           r"Speed",                      r"float"),
-    ("OFF_PLAYER_IS_BOT",      r"Player\b",           r"IsClientBot",                r"bool"),
-    ("OFF_PLAYER_IS_KNOCKED",  r"AttackableEntity|Player", r"IsKnockedDownBleed|PIKCADEGMOH", r"bool"),
-    ("OFF_PLAYER_ATTR",        r"Player\b",           r"IODLOCEJIOK|PlayerAttributes", r"\w+\s*\*"),
-    
-    # --- Bone nodes ---
-    ("OFF_BONE_HEAD",          r"Player\b",           r"EPDCPFACIPG|Head",           r"\w+\s*\*"),
-    ("OFF_BONE_CHEST",         r"Player\b",           r"GBKFHDFCPMD|Chest",          r"\w+\s*\*"),
-    ("OFF_BONE_BODY",          r"Player\b",           r"COBFGNOIPMF|Body",           r"\w+\s*\*"),
-    ("OFF_BONE_NECK",          r"Player\b",           r"FFFPCADFFGA|Neck",           r"\w+\s*\*"),
-    
-    # --- HP / RepData ---
-    ("OFF_REP_HP",             r"ReplicationEntity|RepData", r"m_PRIDataPool|m_CurHp", r"\w+"),
-    ("OFF_HP_CURRENT",         r"\w+",                r"m_CurHp",                    r"uint"),
-    ("OFF_HP_MAX",             r"\w+",                r"m_CurMaxHp",                 r"uint"),
-    
-    # --- IsDead ---
-    ("OFF_IS_DEAD",            r"AttackableEntity",   r"PIKCADEGMOH|IsDead",         r"bool"),
-    
-    # --- Camera / View ---
-    ("OFF_CAMERA_TRANSFORM",   r"Camera|FollowCamera", r"MainCameraTransform|transform", r"\w+\s*\*"),
-    ("OFF_VIEW_MATRIX",        r"Camera|FollowCamera", r"ViewMatrix|AimRotation",     r"\w+"),
-    
-    # --- Unity internals ---
-    ("OFF_GO_TRANSFORM",       r"GameObject",         r"m_Transform|transform",      r"\w+\s*\*"),
-    ("OFF_TRANSFORM_POS",      r"Transform",          r"m_LocalPosition|localPosition", r"Vector3"),
-    ("OFF_TRANSFORM_ROT",      r"Transform",          r"m_LocalRotation|localRotation", r"Quaternion"),
-    
-    # --- String internal (IL2CPP String) ---
-    ("OFF_STRING_LENGTH",      r"",                   r"",                           r""),  # fixed: 0x10
-    ("OFF_STRING_CHARS",       r"",                   r"",                           r""),  # fixed: 0x14
-]
-
-# Fixed IL2CPP offsets (không đổi)
-FIXED_OFFSETS = {
-    "OFF_STRING_LENGTH": 0x10,
-    "OFF_STRING_CHARS": 0x14,
-    "OFF_LIST_ITEMS": 0x10,      # List<T>._items
-    "OFF_LIST_COUNT": 0x18,      # List<T>._size
-    "OFF_ARRAY_LENGTH": 0x18,    # Array.Length (approx)
-    "OFF_ARRAY_DATA": 0x20,      # Array data start
-    "OFF_KLASS_STATIC_FIELDS": 0xB8,  # Il2CppClass.static_fields
-    "OFF_OBJECT_KLASS": 0x0,     # Il2CppObject.klass
-    "OFF_OBJECT_MONITOR": 0x8,   # Il2CppObject.monitor
-    "OFF_FIELDS_START": 0x10,    # Fields start after header
-}
-
-
-@dataclass
-class Offset:
-    name: str
-    value: int
-    class_name: str = ""
-    field_name: str = ""
-    found: bool = False
-    line: int = 0
-
-
-def parse_dump_cs(dump_path: str) -> dict:
-    """Parse dump.cs, extract class → field → offset mappings."""
-    print(f"[*] Reading: {dump_path}")
-    
-    classes = {}  # {class_name: {field_name: (offset, line)}}
-    current_class = None
-    class_re = re.compile(r'(?:public|private|protected|internal)?\s*(?:abstract\s+|sealed\s+)?(?:partial\s+)?class\s+(\w+)')
-    # Match field lines: type name; // 0xOFFSET
-    field_re = re.compile(r'(?:public|private|protected|internal)?\s*(?:static\s+|readonly\s+|const\s+)*([\w<>\[\],.]+)\s+(\w+)\s*(?:=\s*[^;]+)?;\s*//\s*(0x[0-9A-Fa-f]+|\d+)')
-    
-    line_num = 0
     with open(dump_path, 'r', encoding='utf-8', errors='replace') as f:
-        for line in f:
-            line_num += 1
-            line = line.strip()
-            
-            # Detect class
-            cm = class_re.search(line)
-            if cm and '{' in line or (cm and line.endswith('{')):
-                current_class = cm.group(1)
-                if current_class not in classes:
-                    classes[current_class] = {}
-                continue
-            
-            # Detect field with offset
-            if current_class:
-                fm = field_re.search(line)
-                if fm:
-                    ftype = fm.group(1)
-                    fname = fm.group(2)
-                    foffset = fm.group(3)
-                    try:
-                        off_val = int(foffset, 16) if foffset.startswith('0x') else int(foffset)
-                        classes[current_class][fname] = (off_val, line_num, ftype)
-                    except ValueError:
-                        pass
+        lines = f.readlines()
     
-    print(f"[+] Parsed {len(classes)} classes")
-    return classes
-
-
-def find_offsets(classes: dict) -> list[Offset]:
-    """Find target offsets in parsed classes."""
-    results = []
-    
-    for off_name, class_pat, field_pat, type_hint in TARGETS:
-        if not field_pat:  # skip fixed offsets
-            continue
-        
-        offset = Offset(name=off_name, value=0)
-        class_regex = re.compile(class_pat) if class_pat else None
-        field_regex = re.compile(field_pat) if field_pat else None
-        
-        for cls_name, fields in classes.items():
-            # Check class name match
-            if class_regex and not class_regex.search(cls_name):
-                continue
-            
-            for fname, (fval, fline, ftype) in fields.items():
-                # Check field name match
-                if field_regex and not field_regex.search(fname):
-                    continue
-                
-                # Type hint check (soft)
-                if type_hint and type_hint != r"\w+" and type_hint != r"\w+\s*\*":
-                    if type_hint.lower() not in ftype.lower() and ftype.lower() not in type_hint.lower():
-                        # Soft match — still accept but note it
-                        pass
-                
-                offset.value = fval
-                offset.class_name = cls_name
-                offset.field_name = fname
-                offset.found = True
-                offset.line = fline
+    # Find CurrentMatchGame static field (may be before class definition)
+    for i, line in enumerate(lines):
+        if 'CurrentMatchGame' in line and 'static' in line and 'MatchGame' in line:
+            match = re.search(r'public static\s+[\w.<>\[\],]+\s+(CurrentMatchGame);\s*//\s*(0x[0-9A-Fa-f]+)', line)
+            if match:
+                offsets['MATCHGAME_CURRENT'] = match.group(2)
                 break
-            
-            if offset.found:
-                break
-        
-        results.append(offset)
     
-    return results
+    # Find MatchGame class
+    for i, line in enumerate(lines):
+        if re.search(r'class MatchGame\s*[:(]', line) and 'TypeDefIndex' in line:
+            # Extract static fields
+            for j in range(i, min(i+50, len(lines))):
+                match = re.search(r'public static\s+[\w.<>\[\],]+\s+(CurrentMatchGame);\s*//\s*(0x[0-9A-Fa-f]+)', lines[j])
+                if match:
+                    name, offset = match.groups()
+                    if 'CurrentMatchGame' in name:
+                        offsets['MATCHGAME_CURRENT'] = offset
+                
+                match = re.search(r'protected\s+[\w.<>\[\],]+\s+(m_Match);\s*//\s*(0x[0-9A-Fa-f]+)', lines[j])
+                if match:
+                    offsets['MATCHGAME_MATCH'] = match.group(2)
+                
+                match = re.search(r'protected\s+[\w.<>\[\],]+\s+(m_ReplicationEntitis);\s*//\s*(0x[0-9A-Fa-f]+)', lines[j])
+                if match:
+                    offsets['MATCHGAME_REPLICATION'] = match.group(2)
+            break
+    
+    # Find Player class
+    for i, line in enumerate(lines):
+        if re.search(r'class Player\s*:', line) and 'TypeDefIndex' in line:
+            for j in range(i, min(i+500, len(lines))):
+                # TeamModeID
+                match = re.search(r'public\s+uint\s+(TeamModeID);\s*//\s*(0x[0-9A-Fa-f]+)', lines[j])
+                if match:
+                    offsets['PLAYER_TEAM'] = match.group(2)
+                
+                # OriginalNickName
+                match = re.search(r'public\s+string\s+(OriginalNickName);\s*//\s*(0x[0-9A-Fa-f]+)', lines[j])
+                if match:
+                    offsets['PLAYER_NICKNAME'] = match.group(2)
+                
+                # HP field (IODLOCEJIOK at 0x768)
+                match = re.search(r'protected\s+[\w.<>\[\],]+\s+(IODLOCEJIOK);\s*//\s*(0x[0-9A-Fa-f]+)', lines[j])
+                if match:
+                    offsets['PLAYER_HP'] = match.group(2)
+                
+                # Bones (0x6D0-0x6E8)
+                for bone_name in ['EJJBPONNECG', 'GPIBDOCMHBE', 'EMNIJJCEKDD', 'GMJLIMFHMAE']:
+                    match = re.search(rf'protected\s+[\w.<>\[\],]+\s+({bone_name});\s*//\s*(0x[0-9A-Fa-f]+)', lines[j])
+                    if match:
+                        offsets[f'PLAYER_BONE_{bone_name}'] = match.group(2)
+            break
+    
+    # Find Entity class
+    for i, line in enumerate(lines):
+        if 'class Entity' in line and 'MonoBehaviour' in line and 'TypeDefIndex' in line:
+            for j in range(i, min(i+30, len(lines))):
+                match = re.search(r'protected\s+[\w.<>\[\],]+\s+(m_CachedTransform);\s*//\s*(0x[0-9A-Fa-f]+)', lines[j])
+                if match:
+                    offsets['ENTITY_TRANSFORM'] = match.group(2)
+                
+                match = re.search(r'private\s+[\w.<>\[\],]+\s+(m_UniqueID);\s*//\s*(0x[0-9A-Fa-f]+)', lines[j])
+                if match:
+                    offsets['ENTITY_UNIQUE_ID'] = match.group(2)
+            break
+    
+    return offsets
 
+def generate_header(offsets):
+    """Generate FFOffsets.h content"""
+    header = '''#ifndef FF_OFFSETS_H
+#define FF_OFFSETS_H
 
-def generate_header(offsets: list[Offset], output_path: str, version: str = "unknown"):
-    """Generate GameOffsets.h from found offsets."""
-    lines = []
-    lines.append("#pragma once")
-    lines.append("#include <stdint.h>")
-    lines.append("")
-    lines.append("// ============================================================")
-    lines.append(f"// AUTO-GENERATED by auto_offset.py — FF v{version}")
-    lines.append(f"// Generated from dump.cs")
-    lines.append("// ============================================================")
-    lines.append("")
+// Auto-generated from Il2CppDumper dump (FF v1.132.1, metadata v31)
+// Generated by auto_offset.py
+
+// ===== MatchGame (static) =====
+'''
     
-    # Fixed offsets
-    lines.append("// --- Fixed IL2CPP offsets (không đổi) ---")
-    for name, val in sorted(FIXED_OFFSETS.items()):
-        lines.append(f"#define {name:<30} 0x{val:X}")
-    lines.append("")
+    if 'MATCHGAME_CURRENT' in offsets:
+        header += f'#define OFF_MATCHGAME_CURRENT          {offsets["MATCHGAME_CURRENT"]}     // static MatchGame CurrentMatchGame\n'
+    if 'MATCHGAME_MATCH' in offsets:
+        header += f'#define OFF_MATCHGAME_MATCH            {offsets["MATCHGAME_MATCH"]}    // m_Match\n'
+    if 'MATCHGAME_REPLICATION' in offsets:
+        header += f'#define OFF_MATCHGAME_REPLICATION      {offsets["MATCHGAME_REPLICATION"]}    // m_ReplicationEntitis\n'
     
-    # Found offsets
-    lines.append("// --- Game field offsets (từ dump.cs) ---")
-    found_count = 0
-    for off in offsets:
-        if off.found:
-            lines.append(f"#define {off.name:<30} 0x{off.value:X}   // {off.class_name}.{off.field_name}")
-            found_count += 1
-        else:
-            lines.append(f"#define {off.name:<30} 0x0       // TODO: NOT FOUND in dump.cs")
+    header += '''
+// ===== Entity (base) =====
+'''
+    if 'ENTITY_TRANSFORM' in offsets:
+        header += f'#define OFF_ENTITY_TRANSFORM           {offsets["ENTITY_TRANSFORM"]}    // Transform m_CachedTransform\n'
+    if 'ENTITY_UNIQUE_ID' in offsets:
+        header += f'#define OFF_ENTITY_UNIQUE_ID           {offsets["ENTITY_UNIQUE_ID"]}    // uint m_UniqueID\n'
     
-    lines.append("")
-    lines.append(f"// Found: {found_count}/{len(offsets)} offsets")
-    lines.append("")
+    header += '''
+// ===== Player =====
+'''
+    if 'PLAYER_TEAM' in offsets:
+        header += f'#define OFF_PLAYER_TEAM                {offsets["PLAYER_TEAM"]}   // int TeamModeID\n'
+    if 'PLAYER_NICKNAME' in offsets:
+        header += f'#define OFF_PLAYER_NICKNAME            {offsets["PLAYER_NICKNAME"]}   // string OriginalNickName\n'
+    if 'PLAYER_HP' in offsets:
+        header += f'#define OFF_PLAYER_HP                  {offsets["PLAYER_HP"]}   // HP/health\n'
     
-    # Summary comment
-    lines.append("/*")
-    lines.append("  OFFSETS SUMMARY:")
-    for off in offsets:
-        status = f"0x{off.value:X}" if off.found else "NOT FOUND"
-        lines.append(f"    {off.name:<30} {status:<12} {off.class_name}.{off.field_name}")
-    lines.append("*/")
+    # Bones
+    bone_keys = [k for k in offsets.keys() if 'BONE' in k]
+    bone_keys.sort()
+    bone_names = ['0', '1', '2', '3']
+    for i, key in enumerate(bone_keys[:4]):
+        header += f'#define OFF_PLAYER_BONE_{bone_names[i]}              {offsets[key]}   // bone/transform\n'
     
-    header = "\n".join(lines)
+    header += '''
+// ===== Version =====
+#define FF_VERSION                     "1.132.1"
+#define METADATA_VERSION               31
+
+#endif // FF_OFFSETS_H
+'''
+    return header
+
+def main():
+    dump_path = sys.argv[1] if len(sys.argv) > 1 else '/home/user/ff_dump_output/dump.cs'
+    output_path = sys.argv[2] if len(sys.argv) > 2 else 'Sources/FFOffsets.h'
     
-    Path(output_path).parent.mkdir(parents=True, exist_ok=True)
+    if not os.path.exists(dump_path):
+        print(f"Error: dump.cs not found at {dump_path}")
+        sys.exit(1)
+    
+    print(f"Parsing {dump_path}...")
+    offsets = parse_dump_cs(dump_path)
+    
+    if not offsets:
+        print("Warning: No offsets found, using defaults")
+        # Use known offsets as fallback
+        offsets = {
+            'MATCHGAME_CURRENT': '0x8',
+            'MATCHGAME_MATCH': '0x90',
+            'MATCHGAME_REPLICATION': '0xC0',
+            'ENTITY_TRANSFORM': '0x58',
+            'ENTITY_UNIQUE_ID': '0x60',
+            'PLAYER_TEAM': '0x434',
+            'PLAYER_NICKNAME': '0x498',
+            'PLAYER_HP': '0x768',
+        }
+    
+    print(f"Found {len(offsets)} offsets")
+    for k, v in offsets.items():
+        print(f"  {k}: {v}")
+    
+    header = generate_header(offsets)
+    
     with open(output_path, 'w') as f:
         f.write(header)
     
-    print(f"[+] Generated: {output_path}")
-    print(f"[+] Found {found_count}/{len(offsets)} offsets")
-    
-    return found_count
+    print(f"\nWrote {output_path}")
 
-
-def generate_json(offsets: list[Offset], output_path: str, version: str = "unknown"):
-    """Generate JSON config for runtime loading."""
-    data = {
-        "version": version,
-        "fixed": FIXED_OFFSETS,
-        "offsets": {}
-    }
-    for off in offsets:
-        data["offsets"][off.name] = {
-            "value": off.value,
-            "found": off.found,
-            "class": off.class_name,
-            "field": off.field_name,
-        }
-    
-    with open(output_path, 'w') as f:
-        json.dump(data, f, indent=2)
-    print(f"[+] Generated JSON: {output_path}")
-
-
-def main():
-    parser = argparse.ArgumentParser(description="Auto-find FF offsets from dump.cs")
-    parser.add_argument("dump", help="Path to dump.cs")
-    parser.add_argument("-o", "--output", default="Sources/FFOffsets.h", help="Output header file")
-    parser.add_argument("--json", help="Also output JSON config")
-    parser.add_argument("--version", default="unknown", help="FF version string")
-    args = parser.parse_args()
-    
-    if not Path(args.dump).exists():
-        print(f"[!] File not found: {args.dump}")
-        sys.exit(1)
-    
-    # Parse
-    classes = parse_dump_cs(args.dump)
-    
-    # Find offsets
-    offsets = find_offsets(classes)
-    
-    # Generate output
-    found = generate_header(offsets, args.output, args.version)
-    
-    if args.json:
-        generate_json(offsets, args.json, args.version)
-    
-    # Report missing
-    missing = [o for o in offsets if not o.found]
-    if missing:
-        print(f"\n[!] Missing {len(missing)} offsets:")
-        for o in missing:
-            print(f"    - {o.name} (class: {o.class_name or '?'}, field: {o.field_name or '?'})")
-    
-    # Exit code: 0 if all found, 1 if any missing
-    sys.exit(0)  # Always succeed; missing offsets are warnings
-
-
-if __name__ == "__main__":
+if __name__ == '__main__':
     main()
