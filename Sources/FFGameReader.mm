@@ -11,6 +11,8 @@
 // ============================================================
 
 @implementation FFGameReader {
+    void (^_logHandler)(NSString *);
+
     uint64_t _gameBase;
     uint64_t _matchInstance;
     uint64_t _entityList;
@@ -27,10 +29,15 @@
     return inst;
 }
 
+- (void)log:(NSString *)msg {
+    [self log:[NSString stringWithFormat:@"%@", msg]];
+    if (_logHandler) _logHandler(msg);
+}
+
 - (BOOL)resolve {
     if (_resolved) return YES;
     
-    NSLog(@"[GameReader] Resolving game objects via pattern scan...");
+    [self log:[NSString stringWithFormat:@"Resolving game objects via pattern scan..."]];
     
     // Step 1: Find GameAssembly.dylib base
     _gameBase = [[FFMemory shared] findPatternInModule:"GameAssembly.dylib" 
@@ -47,10 +54,10 @@
     }
     
     if (!_gameBase) {
-        NSLog(@"[GameReader] Failed to find game base");
+        [self log:[NSString stringWithFormat:@"Failed to find game base"]];
         return NO;
     }
-    NSLog(@"[GameReader] Game base: 0x%llX", _gameBase);
+    [self log:[NSString stringWithFormat:@"Game base: 0x%llX", _gameBase]];
     
     // Step 2: Find MatchGame static field by scanning for known patterns
     // MatchGame.m_Match is a static field containing pointer to current match
@@ -59,20 +66,20 @@
     // Find "MatchGame" class name string in memory
     uint64_t matchGameStr = [[FFMemory shared] findString:"MatchGame"];
     if (matchGameStr) {
-        NSLog(@"[GameReader] Found 'MatchGame' string at: 0x%llX", matchGameStr);
+        [self log:[NSString stringWithFormat:@"Found 'MatchGame' string at: 0x%llX", matchGameStr]];
         
         // Find references to this string (in class metadata)
         // Class metadata has name pointer at offset 0x08 (Il2CppClass.name)
         // Search for pointers to this string
         uint64_t classRef = [[FFMemory shared] findStringRef:"MatchGame"];
         if (classRef) {
-            NSLog(@"[GameReader] Found class reference at: 0x%llX", classRef);
+            [self log:[NSString stringWithFormat:@"Found class reference at: 0x%llX", classRef]];
             // Class structure: name@0x08, static_fields@0xB8
             uint64_t staticFields = 0;
             [[FFMemory shared] readPtr:classRef + OFF_KLASS_STATIC_FIELDS to:&staticFields];
             if (staticFields) {
                 _matchInstance = staticFields;
-                NSLog(@"[GameReader] Static fields: 0x%llX", _matchInstance);
+                [self log:[NSString stringWithFormat:@"Static fields: 0x%llX", _matchInstance]];
             }
         }
     }
@@ -102,7 +109,7 @@
                 [[FFMemory shared] read:ptr + OFF_LIST_COUNT to:&count size:4];
                 if (count >= 1 && count <= 200) {
                     _entityList = ptr;
-                    NSLog(@"[GameReader] Found entity list at match+0x%X: 0x%llX (count=%d)", offset, ptr, count);
+                    [self log:[NSString stringWithFormat:@"Found entity list at match+0x%X: 0x%llX (count=%d)", offset, ptr, count]];
                     break;
                 }
             }
@@ -123,15 +130,15 @@
                 [[FFMemory shared] readPtr:items to:&firstEntity];
                 if (firstEntity) {
                     _localPlayer = firstEntity;
-                    NSLog(@"[GameReader] Local player: 0x%llX", _localPlayer);
+                    [self log:[NSString stringWithFormat:@"Local player: 0x%llX", _localPlayer]];
                 }
             }
         }
     }
     
     _resolved = YES;
-    NSLog(@"[GameReader] Resolve complete. match=0x%llX list=0x%llX local=0x%llX", 
-          _matchInstance, _entityList, _localPlayer);
+    [self log:[NSString stringWithFormat:@"Resolve complete. match=0x%llX list=0x%llX local=0x%llX", 
+          _matchInstance, _entityList, _localPlayer]];
     
     return (_matchInstance != 0 || _entityList != 0);
 }
@@ -150,11 +157,11 @@
     [[FFMemory shared] read:_entityList + OFF_LIST_COUNT to:&count size:4];
     
     if (count <= 0 || count > 200 || !items) {
-        NSLog(@"[GameReader] Invalid entity list: items=0x%llX count=%d", items, count);
+        [self log:[NSString stringWithFormat:@"Invalid entity list: items=0x%llX count=%d", items, count]];
         return players;
     }
     
-    NSLog(@"[GameReader] Reading %d entities from 0x%llX", count, items);
+    [self log:[NSString stringWithFormat:@"Reading %d entities from 0x%llX", count, items]];
     
     // Each item in List<T> is a pointer (8 bytes on64-bit)
     for (int i = 0; i < count; i++) {

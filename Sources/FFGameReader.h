@@ -10,6 +10,9 @@
 
 @interface FFGameReader : NSObject
 
+// Log callback - set by UI to display logs
+@property (nonatomic, copy) void (^logHandler)(NSString *message);
+
 + (instancetype)shared;
 
 // Resolve all game objects (call once after IL2CPP init)

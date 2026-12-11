@@ -39,6 +39,14 @@
     [self loadConfig];
     [self log:@"NAPO ESP RE v1.0" level:@"INFO"];
     [self log:@"External Memory Scanner ready" level:@"INFO"];
+    
+    // Wire GameReader logs to UI
+    __weak typeof(self) weakSelf = self;
+    [FFGameReader shared].logHandler = ^(NSString *msg) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [weakSelf log:msg level:@"INFO"];
+        });
+    };
 }
 
 - (void)buildUI {
