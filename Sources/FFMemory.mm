@@ -194,7 +194,7 @@ struct dyld_all_image_infos_local {
     }
     
     // Read dyld image list
-    struct dyld_all_image_infos_local *imageInfos = (struct dyld_all_image_infos *)malloc(sizeof(struct dyld_all_image_infos_local));
+    struct dyld_all_image_infos_local *imageInfos = (struct dyld_all_image_infos_local *)malloc(sizeof(struct dyld_all_image_infos_local));
     if (!imageInfos) return 0;
     
     vm_size_t outSize = 0;
@@ -214,7 +214,7 @@ struct dyld_all_image_infos_local {
         return 0;
     }
     
-    struct dyld_image_info_local *imageArray = (struct dyld_image_info *)malloc(infoCount * sizeof(struct dyld_image_info_local));
+    struct dyld_image_info_local *imageArray = (struct dyld_image_info_local *)malloc(infoCount * sizeof(struct dyld_image_info_local));
     if (!imageArray) {
         free(imageInfos);
         return 0;
