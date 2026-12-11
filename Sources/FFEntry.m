@@ -337,12 +337,17 @@
 }
 
 - (void)tick {
-    // Heavy memory scanning MUST NOT run on main thread (10s watchdog)
+    // Heavy memory scanning MUST NOT run on main thread (10s watchdog).
+    // Single-flight: drop the tick if the previous scan is still running
+    // (prevents queue buildup + log spam after Stop).
     static dispatch_queue_t scanQueue;
     static dispatch_once_t onceToken;
+    static _Atomic(BOOL) busy = NO;
     dispatch_once(&onceToken, ^{
         scanQueue = dispatch_queue_create("com.napo.esp.scan", DISPATCH_QUEUE_SERIAL);
     });
+    if (busy) return;
+    busy = YES;
     dispatch_async(scanQueue, ^{
         FFGameReader *reader = [FFGameReader shared];
         NSArray *players = [reader updatePlayers];
@@ -350,6 +355,7 @@
         dispatch_async(dispatch_get_main_queue(), ^{
             self->_playerLabel.text = [NSString stringWithFormat:@"Players: %lu", (unsigned long)count];
         });
+        busy = NO;
     });
 }
 

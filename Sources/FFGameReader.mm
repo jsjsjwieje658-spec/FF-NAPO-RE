@@ -5,6 +5,10 @@
 #import "FFOffsets.h"
 #include <math.h>
 #include <string.h>
+#ifndef memmem
+extern "C" void *memmem(const void *haystack, size_t haystackLen,
+                        const void *needle, size_t needleLen);
+#endif
 
 // ============================================================
 // FFGameReader — EXTERNAL memory scanner
@@ -29,6 +33,9 @@
     int32_t  _cachedTdCount;
     BOOL     _cachedTdefInfo;
     BOOL     _resolving;
+    uint64_t _cachedClassAddr;    // GameFacade Il2CppClass (name-scan result)
+    uint64_t _staticFieldsAddr;   // GameFacade static_fields block
+    CFAbsoluteTime _lastFailAt;   // resolve backoff (anti-spam)
 }
 
 + (instancetype)shared {
@@ -116,9 +123,14 @@
 - (BOOL)resolve {
     if (_resolved) return YES;
     if (_resolving) return NO;   // already scanning on another call
-    _resolving = YES;
+    // Backoff: max 1 retry / 2s after a failure (anti-spam)
+    if (_lastFailAt > 0 && (CFAbsoluteTimeGetCurrent() - _lastFailAt) < 2.0) return NO;
 
     FFMemory *mem = [FFMemory shared];
+    if (!mem.attached) return NO;   // detached: silent, no log spam
+
+    _resolving = YES;
+    _lastFailAt = CFAbsoluteTimeGetCurrent();  // attempt stamp, cleared on success
     [self log:@"Resolving via IL2CPP metadata..."];
 
     // ========================================================
@@ -255,90 +267,110 @@
     [self log:[NSString stringWithFormat:@"GameFacade tdef idx: %d", gfTdIdx]];
 
     // ========================================================
-    // Step 6: Find MetadataRegistration in binary
-    // Pattern: two consecutive uint64 == tdCount
-    // Located at MetadataRegistration + 0x50 (typeDefinitionsSizesCount)
-    // types pointer is at MetadataRegistration + 0x28
+    // Step 6: Locate GameFacade Il2CppClass via name-pointer scan
+    // class->name / class->namespaze point INTO the mapped metadata
+    // string heap, whose addresses we already know:
+    //   S_name = strTable + nameIndex
+    //   S_ns   = strTable + namespaceIndex
+    // Scan process memory for the 8-byte value S_name, then validate
+    // that +8 (or nameOff+8) equals S_ns. No MetadataRegistration needed.
     // ========================================================
-    uint64_t typesArray = _cachedTypesArray;
-    if (!typesArray) {
-        uint64_t needle[2] = {(uint64_t)tdCount, (uint64_t)tdCount};
-        uint8_t *nBytes = (uint8_t *)needle;
+    uint64_t gfClass = _cachedClassAddr;
+    if (!gfClass) {
+        uint32_t nsIdx = 0;
+        [mem read:tdTable + (uint64_t)gfTdIdx * tdStride + 4 to:&nsIdx size:4];
+        uint64_t nameStrAddr = strTable + (uint64_t)gfStrIdx;
+        uint64_t nsStrAddr   = strTable + (uint64_t)nsIdx;
+        [self log:[NSString stringWithFormat:@"Class scan: name@0x%llX ns@0x%llX (\"%s\")",
+                    nameStrAddr, nsStrAddr, "GameFacade"]];
 
-        uint64_t scanStart = 0x100000000ULL;
-        uint64_t scanEnd   = 0x400000000ULL;
-        size_t chunkSize = 64 * 1024;
+        uint8_t needle[8];
+        memcpy(needle, &nameStrAddr, 8);
+
+        uint64_t ranges[4][2] = {
+            {0x100000000ULL, 0x140000000ULL},
+            {0x140000000ULL, 0x1C0000000ULL},
+            {0x1C0000000ULL, 0x400000000ULL},
+            {0x400000000ULL, 0x800000000ULL},
+        };
+        size_t chunkSize = 256 * 1024;
         uint8_t *buf = (uint8_t *)malloc(chunkSize);
         if (!buf) { _resolving = NO; return NO; }
 
-        for (uint64_t addr = scanStart; addr < scanEnd && !typesArray; addr += chunkSize) {
-            vm_size_t outSize = 0;
-            if (vm_read_overwrite(mem.targetTask, addr, chunkSize, (vm_address_t)buf, &outSize) != KERN_SUCCESS)
-                continue;
+        for (int r = 0; r < 4 && !gfClass; r++) {
+            uint64_t scanStart = ranges[r][0], scanEnd = ranges[r][1];
+            [self log:[NSString stringWithFormat:@"Scanning %llX-%llX ...", scanStart, scanEnd]];
+            uint64_t chunkNo = 0;
+            for (uint64_t addr = scanStart; addr < scanEnd && !gfClass; addr += (chunkSize - 8)) {
+                vm_size_t outSize = 0;
+                if (vm_read_overwrite(mem.targetTask, addr, chunkSize, (vm_address_t)buf, &outSize) != KERN_SUCCESS)
+                    continue;
+                if (outSize < 8) continue;
 
-            for (size_t i = 0; i + 16 <= outSize; i += 8) {
-                if (memcmp(buf + i, nBytes, 16) == 0) {
-                    // Found pattern at addr+i = MetadataRegistration + 0x50
-                    // types pointer at (addr+i) - 0x28
-                    uint64_t typesPtr = 0;
-                    uint64_t candidate = (addr + i) - 0x28;
-                    if ([mem read:candidate to:&typesPtr size:8] && typesPtr > 0x100000000) {
-                        // Verify: first entry should be a valid pointer
-                        uint64_t first = 0;
-                        if ([mem read:typesPtr to:&first size:8] && first > 0x100000000) {
-                            typesArray = typesPtr;
-                            [self log:[NSString stringWithFormat:@"MetadataRegistration @ 0x%llX", candidate]];
-                            break;
+                uint8_t *p = buf;
+                size_t remain = (size_t)outSize;
+                while (remain >= 8 && !gfClass) {
+                    uint8_t *hit = (uint8_t *)memmem(p, remain, needle, 8);
+                    if (!hit) break;
+                    uint64_t hitAddr = addr + (uint64_t)(hit - buf);
+                    // Validate candidate class structs: name at nameOff, ns at nameOff+8
+                    for (int nameOff = 8; nameOff <= 32 && !gfClass; nameOff += 8) {
+                        uint64_t K = hitAddr - (uint64_t)nameOff;
+                        if (K < 0x100000000ULL) continue;
+                        uint64_t ns = 0;
+                        if ([mem read:K + nameOff + 8 to:&ns size:8] && ns == nsStrAddr) {
+                            uint64_t image = 0;
+                            [mem read:K to:&image size:8];
+                            if (image >= 0x100000000ULL && image <= 0x800000000ULL) {
+                                gfClass = K;
+                                [self log:[NSString stringWithFormat:@"GameFacade class: 0x%llX (nameOff=%d)", K, nameOff]];
+                                break;
+                            }
                         }
                     }
+                    p = hit + 1;
+                    remain = (size_t)outSize - (size_t)(p - buf);
                 }
+                // throttle: 1 sleep per 16 chunks (4MB)
+                if ((++chunkNo & 0xF) == 0) usleep(200);
             }
-            usleep(200);
+            if (!gfClass) [self log:[NSString stringWithFormat:@"  not in %llX-%llX", scanStart, scanEnd]];
         }
         free(buf);
-        if (!typesArray) {
-            [self log:@"MetadataRegistration not found"];
+        if (!gfClass) {
+            [self log:@"GameFacade class not found (name scan)"];
             _resolving = NO;
             return NO;
         }
-        _cachedTypesArray = typesArray;
+        _cachedClassAddr = gfClass;
     }
-    [self log:[NSString stringWithFormat:@"Types array: 0x%llX", typesArray]];
 
     // ========================================================
-    // Step 7: Get GameFacade's Il2CppType from types array
-    // types[tdIdx] → Il2CppType*
-    // ========================================================
-    uint64_t gfType = 0;
-    if (![mem read:typesArray + (uint64_t)gfTdIdx * 8 to:&gfType size:8] || !gfType) {
-        [self log:@"Cannot read GameFacade Il2CppType"];
-        _resolving = NO;
-        return NO;
-    }
-    [self log:[NSString stringWithFormat:@"GameFacade Il2CppType: 0x%llX", gfType]];
-
-    // ========================================================
-    // Step 8: Get class pointer from Il2CppType
-    // Il2CppType->data.klass at offset 0x00 (for CLASS type)
-    // ========================================================
-    uint64_t gfClass = 0;
-    if (![mem read:gfType to:&gfClass size:8] || !gfClass) {
-        [self log:@"Cannot read class pointer from Il2CppType"];
-        _resolving = NO;
-        return NO;
-    }
-    [self log:[NSString stringWithFormat:@"GameFacade class: 0x%llX", gfClass]];
-
-    // ========================================================
-    // Step 9: Get static_fields from class
-    // Il2CppClass.static_fields at offset 0xB8
+    // Step 7: static_fields from Il2CppClass (offset 0xB8 for v29+)
     // ========================================================
     uint64_t staticFields = 0;
-    if (![mem read:gfClass + 0xB8 to:&staticFields size:8] || !staticFields) {
+    [mem read:gfClass + 0xB8 to:&staticFields size:8];
+    if (!staticFields || staticFields < 0x100000000ULL || staticFields > 0x800000000ULL) {
+        // Fallback: probe nearby offsets for a readable heap block
+        uint64_t found = 0;
+        for (uint32_t off = 0x60; off <= 0x150 && !found; off += 8) {
+            uint64_t cand = 0;
+            if (![mem read:gfClass + off to:&cand size:8]) continue;
+            if (cand < 0x100000000ULL || cand > 0x800000000ULL) continue;
+            uint64_t probe = 0;
+            if ([mem read:cand + 0x10 to:&probe size:8]) {
+                found = cand;
+                [self log:[NSString stringWithFormat:@"static_fields via scan @ class+0x%X", off]];
+            }
+        }
+        staticFields = found;
+    }
+    if (!staticFields) {
         [self log:@"Cannot read static_fields from class"];
         _resolving = NO;
         return NO;
     }
+    _staticFieldsAddr = staticFields;
     [self log:[NSString stringWithFormat:@"GameFacade static_fields: 0x%llX", staticFields]];
 
     // ========================================================
@@ -346,10 +378,16 @@
     // This is a MatchGame* pointer (null if not in match)
     // ========================================================
     uint64_t currentMatch = 0;
-    if (![mem read:staticFields + 0x8 to:&currentMatch size:8] || !currentMatch) {
+    [mem read:staticFields + 0x8 to:&currentMatch size:8];
+    if (currentMatch && (currentMatch < 0x100000000ULL || currentMatch > 0x800000000ULL)) {
+        [self log:[NSString stringWithFormat:@"CurrentMatchGame garbage 0x%llX (bad static_fields?)", currentMatch]];
+        currentMatch = 0;
+    }
+    if (!currentMatch) {
         [self log:@"CurrentMatchGame is NULL (not in match yet?)"];
         _resolved = YES;      // resolve succeeded structurally; just not in match
         _resolving = NO;
+        _lastFailAt = 0;      // structural success — clear backoff
         return NO;
     }
     _matchInstance = currentMatch;
@@ -401,8 +439,25 @@
         }
     }
 
+    [self resolveLocal];
+
+    _resolved = YES;
+    _resolving = NO;
+    _lastFailAt = 0;
+    [self log:[NSString stringWithFormat:@"Resolve DONE. match=0x%llX list=0x%llX local=0x%llX",
+                _matchInstance, _entityList, _localPlayer]];
+
+    return (_matchInstance != 0);
+}
+
+
+// ============================================================
+// STEP 12 — find local player from entity list (re-runnable)
+// ============================================================
+- (void)resolveLocal {
+    FFMemory *mem = [FFMemory shared];
+    if (!mem.attached || !_entityList) return;
     // ========================================================
-    // Step 12: Find local player from entity list
     // For Dictionary: iterate entries, each entry has value at some offset
     // ========================================================
     if (_entityList) {
@@ -453,12 +508,6 @@
         }
     }
 
-    _resolved = YES;
-    _resolving = NO;
-    [self log:[NSString stringWithFormat:@"Resolve DONE. match=0x%llX list=0x%llX local=0x%llX",
-                _matchInstance, _entityList, _localPlayer]];
-
-    return (_matchInstance != 0);
 }
 
 // ============================================================
@@ -467,10 +516,30 @@
 - (NSArray<FFPlayer *> *)updatePlayers {
     NSMutableArray<FFPlayer *> *players = [NSMutableArray array];
 
-    if (!_resolved) [self resolve];
-    if (!_entityList) return players;
-
     FFMemory *mem = [FFMemory shared];
+    if (!mem.attached) return players;   // detached: silent
+    if (!_resolved) {
+        if (![self resolve]) return players;
+    }
+
+    // Detect match enter/leave: re-read CurrentMatchGame each tick
+    if (_staticFieldsAddr) {
+        uint64_t m = 0;
+        [mem read:_staticFieldsAddr + 0x8 to:&m size:8];
+        if (m && (m < 0x100000000ULL || m > 0x800000000ULL)) m = 0;
+        if (m != _matchInstance) {
+            _matchInstance = m;
+            _entityList = 0;
+            _localPlayer = 0;
+            _resolved = NO;   // re-run (fast: class/static/tdef all cached)
+            if (![self resolve]) return players;
+        }
+    }
+
+    // Local player may not have been in the dict yet (late join) — retry
+    if (_entityList && !_localPlayer) [self resolveLocal];
+
+    if (!_entityList) return players;
 
     // Try Dictionary layout first: entries@0x08, count@0x10
     uint64_t entries = 0;
