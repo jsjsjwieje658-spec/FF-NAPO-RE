@@ -158,21 +158,8 @@ jobs:
             exit 1
           fi
           
-          # 2. Create _CodeSignature/CodeResources
-          mkdir -p "$APP_BUNDLE/_CodeSignature"
-          cat > "$APP_BUNDLE/_CodeSignature/CodeResources" << 'CRE'
-          <?xml version="1.0" encoding="UTF-8"?>
-          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-          <plist version="1.0">
-          <dict>
-            <key>files</key>
-            <dict/>
-            <key>files2</key>
-            <dict/>
-          </dict>
-          </plist>
-          CRE
-          echo "Created _CodeSignature/CodeResources"
+          # NOTE: Do NOT create _CodeSignature - TrollStore creates it during install
+          # A fake CodeResources causes "ldid: Unsupported Mach-O type" error
           
           # 3. Sign binary with ldid + entitlements for TrollStore
           # Entitlements needed: task_for_pid-allow, get-task-allow, no-container
@@ -218,9 +205,7 @@ jobs:
           echo "=== Checking binary ==="
           unzip -p NAPO-ESP-RE.ipa "Payload/*.app/NAPOESP" 2>/dev/null | head -c 4 | xxd || { echo "ERROR: No binary!"; exit 1; }
           
-          # Verify _CodeSignature
-          echo "=== Checking _CodeSignature ==="
-          unzip -l NAPO-ESP-RE.ipa | grep -c "_CodeSignature" || echo "WARNING: No _CodeSignature"
+          # NOTE: _CodeSignature is created by TrollStore during install, not in IPA
 
       - name: Upload IPA
         uses: actions/upload-artifact@v4
