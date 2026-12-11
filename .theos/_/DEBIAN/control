@@ -1,0 +1,10 @@
+Package: com.napo.esp.re
+Name: NAPO-ESP-RE
+Depends: mobilesubstrate, firmware (>= 14.0)
+Description: Free Fire ESP/Aimbot RE reconstruction — educational
+Maintainer: jsjsjwieje658
+Author: jsjsjwieje658
+Section: Tweaks
+Architecture: iphoneos-arm
+Version: 1.0.0
+Installed-Size: 159

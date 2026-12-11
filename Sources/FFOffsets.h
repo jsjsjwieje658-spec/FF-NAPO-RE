@@ -59,6 +59,15 @@
 #define OFF_ENTITY_TRANSFORM            0x58    // Entity.m_CachedTransform
 #define OFF_ENTITY_UNIQUE_ID            0x60    // Entity.m_UniqueID
 
+// --- ESP Constants ---
+#define ESP_MAX_DISTANCE                300.0f
+
+// --- Match Status ---
+#define OFF_MATCH_STATUS                0x00    // TODO: verify
+
+// --- RepData Max HP ---
+#define OFF_REP_MAX_HP                  OFF_HP_MAX
+
 // --- GameAssembly pattern ---
 #define GAME_ASSEMBLY_SIG               "\xF0\x1B\x00\x00"
 
