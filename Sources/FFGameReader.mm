@@ -4,16 +4,18 @@
 #import "FFCore.h"
 #import "FFOffsets.h"
 #include <math.h>
+#include <string.h>
 
 // ============================================================
 // FFGameReader — EXTERNAL memory scanner
-// Uses pattern scanning instead of IL2CPP runtime calls
+// Uses IL2CPP metadata parsing + pattern scanning
 // ============================================================
 
 @implementation FFGameReader {
     void (^_logHandler)(NSString *);
 
     uint64_t _gameBase;
+    uint64_t _metadataBase;
     uint64_t _matchInstance;
     uint64_t _entityList;
     uint64_t _localPlayer;
@@ -35,160 +37,471 @@
     if (_logHandler) _logHandler(msg);
 }
 
-- (BOOL)resolve {
-    if (_resolved) return YES;
-    
-    [self log:[NSString stringWithFormat:@"Resolving game objects via pattern scan..."]];
-    
-    // Step 1: Find GameAssembly.dylib base
-    _gameBase = [[FFMemory shared] findPatternInModule:"GameAssembly.dylib" 
-                                               pattern:(uint8_t[]){0x00} 
-                                                  mask:"?" 
-                                                 length:1];
-    
-    // Alternative: find by known IL2CPP metadata signature
-    // IL2CPP metadata header starts with 0xF0 0x1B 0x00 0x00 (version 24.x)
-    if (!_gameBase) {
-        _gameBase = [[FFMemory shared] findPattern:(uint8_t[]){0xF0, 0x1B, 0x00, 0x00} 
-                                              mask:"xxxx" 
-                                             length:4];
+// ============================================================
+// Helper: scan memory for a byte pattern
+// ============================================================
+- (uint64_t)scanForPattern:(const uint8_t *)pattern mask:(const char *)mask length:(size_t)len
+                 startAddr:(uint64_t)start endAddr:(uint64_t)end {
+    FFMemory *mem = [FFMemory shared];
+    size_t chunkSize = 64 * 1024;
+    uint8_t *buf = (uint8_t *)malloc(chunkSize);
+    if (!buf) return 0;
+
+    uint64_t result = 0;
+    for (uint64_t addr = start; addr < end && !result; addr += chunkSize) {
+        vm_size_t outSize = 0;
+        if (vm_read_overwrite(mem.targetTask, addr, chunkSize, (vm_address_t)buf, &outSize) != KERN_SUCCESS)
+            continue;
+
+        for (size_t i = 0; i + len <= outSize; i++) {
+            BOOL match = YES;
+            for (size_t j = 0; j < len; j++) {
+                if (mask[j] != '?' && buf[i + j] != pattern[j]) {
+                    match = NO;
+                    break;
+                }
+            }
+            if (match) {
+                result = addr + i;
+                break;
+            }
+        }
+        usleep(200);
     }
-    
-    if (!_gameBase) {
-        [self log:[NSString stringWithFormat:@"Failed to find game base"]];
-        return NO;
-    }
-    [self log:[NSString stringWithFormat:@"Game base: 0x%llX", _gameBase]];
-    
-    // Step 2: Find MatchGame static field by scanning for known patterns
-    // MatchGame.m_Match is a static field containing pointer to current match
-    // Pattern: look for static field access instructions
-    
-    // Find "MatchGame" class name string in memory
-    uint64_t matchGameStr = [[FFMemory shared] findString:"MatchGame"];
-    if (matchGameStr) {
-        [self log:[NSString stringWithFormat:@"Found 'MatchGame' string at: 0x%llX", matchGameStr]];
-        
-        // Find references to this string (in class metadata)
-        // Class metadata has name pointer at offset 0x08 (Il2CppClass.name)
-        // Search for pointers to this string
-        uint64_t classRef = [[FFMemory shared] findStringRef:"MatchGame"];
-        if (classRef) {
-            [self log:[NSString stringWithFormat:@"Found class reference at: 0x%llX", classRef]];
-            // Class structure: name@0x08, static_fields@0xB8
-            uint64_t staticFields = 0;
-            [[FFMemory shared] readPtr:classRef + OFF_KLASS_STATIC_FIELDS to:&staticFields];
-            if (staticFields) {
-                _matchInstance = staticFields;
-                [self log:[NSString stringWithFormat:@"Static fields: 0x%llX", _matchInstance]];
+    free(buf);
+    return result;
+}
+
+// ============================================================
+// Helper: find a null-terminated string in a memory region
+// Returns offset from region start, or -1
+// ============================================================
+- (int32_t)findCStringInRegion:(uint64_t)region size:(uint32_t)size name:(const char *)name {
+    FFMemory *mem = [FFMemory shared];
+    size_t nlen = strlen(name);
+    size_t chunkSize = 64 * 1024;
+    uint8_t *buf = (uint8_t *)malloc(chunkSize);
+    if (!buf) return -1;
+
+    int32_t result = -1;
+    for (uint32_t off = 0; off < size && result < 0; off += chunkSize) {
+        size_t toRead = MIN(chunkSize, (size_t)(size - off));
+        if (![mem read:region + off to:buf size:toRead]) continue;
+
+        for (size_t i = 0; i + nlen < toRead; i++) {
+            if (memcmp(buf + i, name, nlen) == 0 && buf[i + nlen] == 0) {
+                result = (int32_t)(off + i);
+                break;
             }
         }
     }
-    
-    // Step 3: Find entity list by scanning for array patterns
-    // Unity List<T> or Dictionary has items pointer at 0x10, count at 0x18
-    // Look for a structure that looks like entity list
-    
-    // Try to find by scanning for typical entity count (8-64 players in FF)
-    // Pattern: int32 count (8-64) followed by array pointer
-    // This is heuristic - in production would use better patterns
-    
-    // Step 4: Find local player
-    // LocalPlayer is usually accessible via static field or singleton
-    // Try common offsets from MatchGame
-    
-    if (_matchInstance) {
-        // Try reading entity list from match instance
-        // Common pattern: match + some_offset -> entity container
+    free(buf);
+    return result;
+}
+
+// ============================================================
+// RESOLVE — parse IL2CPP metadata to find game objects
+// ============================================================
+- (BOOL)resolve {
+    if (_resolved) return YES;
+
+    FFMemory *mem = [FFMemory shared];
+    [self log:@"Resolving via IL2CPP metadata..."];
+
+    // ========================================================
+    // Step 1: Find global-metadata.dat in memory (magic 0xFAB11BAF)
+    // ========================================================
+    uint64_t md = [self scanForPattern:(uint8_t[]){0xAF,0x1B,0xB1,0xFA}
+                                  mask:"xxxx" length:4
+                             startAddr:0x100000000ULL endAddr:0x400000000ULL];
+    if (!md) {
+        [self log:@"Failed to find metadata (0xFAB11BAF)"];
+        return NO;
+    }
+    _metadataBase = md;
+    [self log:[NSString stringWithFormat:@"Metadata base: 0x%llX", md]];
+
+    // ========================================================
+    // Step 2: Parse metadata header
+    // Header is uint32 array. Key indices:
+    //   [1]=version, [6]=stringOffset, [7]=stringSize
+    //   [24]=tdefOffset, [25]=tdefSize
+    //   [26]=imageOffset, [27]=imageSize
+    // ========================================================
+    uint32_t hdr[32] = {0};
+    if (![mem read:md to:hdr size:128]) {
+        [self log:@"Cannot read metadata header"];
+        return NO;
+    }
+
+    uint32_t ver    = hdr[1];
+    uint32_t strOff = hdr[6],  strSz  = hdr[7];
+    uint32_t tdOff  = hdr[24], tdSz   = hdr[25];
+    uint32_t imgOff = hdr[26], imgSz  = hdr[27];
+
+    uint64_t strTable  = md + strOff;
+    uint64_t tdTable   = md + tdOff;
+    uint64_t imgTable  = md + imgOff;
+
+    [self log:[NSString stringWithFormat:@"v%d  str@0x%X+%u  tdef@0x%X+%u  img@0x%X+%u",
+                ver, strOff, strSz, tdOff, tdSz, imgOff, imgSz]];
+
+    if (ver < 24 || ver > 32 || tdSz == 0 || strSz == 0) {
+        [self log:@"Invalid metadata header"];
+        return NO;
+    }
+
+    // ========================================================
+    // Step 3: Find "GameFacade" in string table
+    // GameFacade has static field CurrentMatchGame @ 0x8
+    // ========================================================
+    int32_t gfStrIdx = [self findCStringInRegion:strTable size:strSz name:"GameFacade"];
+    if (gfStrIdx < 0) {
+        [self log:@"'GameFacade' string not found in metadata"];
+        return NO;
+    }
+    [self log:[NSString stringWithFormat:@"GameFacade string idx: %d", gfStrIdx]];
+
+    // ========================================================
+    // Step 4: Detect type definition stride
+    // Parse images to find maxEnd = max(typeStart + typeCount)
+    // Then find stride where tdefSize / stride == maxEnd
+    // ========================================================
+    int32_t tdStride = 0, tdCount = 0;
+    {
+        int32_t maxEnd = 0;
+        int32_t imgCount = (int32_t)(imgSz / 0x28); // image stride = 0x28
+        for (int32_t i = 0; i < imgCount; i++) {
+            uint32_t img[10] = {0};
+            if (![mem read:imgTable + (uint64_t)i * 0x28 to:img size:0x28]) continue;
+            int32_t typeStart = (int32_t)img[2]; // offset 0x08
+            int32_t typeCount = (int32_t)img[3]; // offset 0x0C
+            int32_t end = typeStart + typeCount;
+            if (end > maxEnd) maxEnd = end;
+        }
+
+        // Try strides from 0x80 down to 0x30, step 4
+        for (int st = 0x80; st >= 0x30; st -= 4) {
+            if (tdSz % st == 0 && tdSz / st == maxEnd) {
+                tdStride = st;
+                break;
+            }
+        }
+        // Fallback: any stride that divides tdSz
+        if (!tdStride) {
+            for (int st = 0x80; st >= 0x30; st -= 4) {
+                if (tdSz % st == 0) {
+                    tdStride = st;
+                    break;
+                }
+            }
+        }
+        if (!tdStride) {
+            [self log:[NSString stringWithFormat:@"Cannot detect tdef stride (tdSz=%u maxEnd=%d)", tdSz, maxEnd]];
+            return NO;
+        }
+        tdCount = (int32_t)(tdSz / tdStride);
+    }
+    [self log:[NSString stringWithFormat:@"tdef: stride=0x%X count=%d", tdStride, tdCount]];
+
+    // ========================================================
+    // Step 5: Find GameFacade type definition index
+    // Type def name index is at offset 0x00 of each entry
+    // ========================================================
+    int32_t gfTdIdx = -1;
+    for (int32_t i = 0; i < tdCount; i++) {
+        uint32_t nameIdx = 0;
+        if (![mem read:tdTable + (uint64_t)i * tdStride to:&nameIdx size:4]) continue;
+        if ((int32_t)nameIdx == gfStrIdx) {
+            gfTdIdx = i;
+            break;
+        }
+    }
+    if (gfTdIdx < 0) {
+        [self log:@"GameFacade type definition not found"];
+        return NO;
+    }
+    [self log:[NSString stringWithFormat:@"GameFacade tdef idx: %d", gfTdIdx]];
+
+    // ========================================================
+    // Step 6: Find MetadataRegistration in binary
+    // Pattern: two consecutive uint64 == tdCount
+    // Located at MetadataRegistration + 0x50 (typeDefinitionsSizesCount)
+    // types pointer is at MetadataRegistration + 0x28
+    // ========================================================
+    uint64_t typesArray = 0;
+    {
+        uint64_t needle[2] = {(uint64_t)tdCount, (uint64_t)tdCount};
+        uint8_t *nBytes = (uint8_t *)needle;
+
+        uint64_t scanStart = 0x100000000ULL;
+        uint64_t scanEnd   = 0x400000000ULL;
+        size_t chunkSize = 64 * 1024;
+        uint8_t *buf = (uint8_t *)malloc(chunkSize);
+        if (!buf) return NO;
+
+        for (uint64_t addr = scanStart; addr < scanEnd && !typesArray; addr += chunkSize) {
+            vm_size_t outSize = 0;
+            if (vm_read_overwrite(mem.targetTask, addr, chunkSize, (vm_address_t)buf, &outSize) != KERN_SUCCESS)
+                continue;
+
+            for (size_t i = 0; i + 16 <= outSize; i += 8) {
+                if (memcmp(buf + i, nBytes, 16) == 0) {
+                    // Found pattern at addr+i = MetadataRegistration + 0x50
+                    // types pointer at (addr+i) - 0x28
+                    uint64_t typesPtr = 0;
+                    uint64_t candidate = (addr + i) - 0x28;
+                    if ([mem read:candidate to:&typesPtr size:8] && typesPtr > 0x100000000) {
+                        // Verify: first entry should be a valid pointer
+                        uint64_t first = 0;
+                        if ([mem read:typesPtr to:&first size:8] && first > 0x100000000) {
+                            typesArray = typesPtr;
+                            [self log:[NSString stringWithFormat:@"MetadataRegistration @ 0x%llX", candidate]];
+                            break;
+                        }
+                    }
+                }
+            }
+            usleep(200);
+        }
+        free(buf);
+    }
+    if (!typesArray) {
+        [self log:@"MetadataRegistration not found"];
+        return NO;
+    }
+    [self log:[NSString stringWithFormat:@"Types array: 0x%llX", typesArray]];
+
+    // ========================================================
+    // Step 7: Get GameFacade's Il2CppType from types array
+    // types[tdIdx] → Il2CppType*
+    // ========================================================
+    uint64_t gfType = 0;
+    if (![mem read:typesArray + (uint64_t)gfTdIdx * 8 to:&gfType size:8] || !gfType) {
+        [self log:@"Cannot read GameFacade Il2CppType"];
+        return NO;
+    }
+    [self log:[NSString stringWithFormat:@"GameFacade Il2CppType: 0x%llX", gfType]];
+
+    // ========================================================
+    // Step 8: Get class pointer from Il2CppType
+    // Il2CppType->data.klass at offset 0x00 (for CLASS type)
+    // ========================================================
+    uint64_t gfClass = 0;
+    if (![mem read:gfType to:&gfClass size:8] || !gfClass) {
+        [self log:@"Cannot read class pointer from Il2CppType"];
+        return NO;
+    }
+    [self log:[NSString stringWithFormat:@"GameFacade class: 0x%llX", gfClass]];
+
+    // ========================================================
+    // Step 9: Get static_fields from class
+    // Il2CppClass.static_fields at offset 0xB8
+    // ========================================================
+    uint64_t staticFields = 0;
+    if (![mem read:gfClass + 0xB8 to:&staticFields size:8] || !staticFields) {
+        [self log:@"Cannot read static_fields from class"];
+        return NO;
+    }
+    [self log:[NSString stringWithFormat:@"GameFacade static_fields: 0x%llX", staticFields]];
+
+    // ========================================================
+    // Step 10: Read CurrentMatchGame (static_fields + 0x8)
+    // This is a MatchGame* pointer (null if not in match)
+    // ========================================================
+    uint64_t currentMatch = 0;
+    if (![mem read:staticFields + 0x8 to:&currentMatch size:8] || !currentMatch) {
+        [self log:@"CurrentMatchGame is NULL (not in match yet?)"];
+        _resolved = YES;
+        return NO;
+    }
+    _matchInstance = currentMatch;
+    [self log:[NSString stringWithFormat:@"CurrentMatchGame: 0x%llX", _matchInstance]];
+
+    // ========================================================
+    // Step 11: Find entity list
+    // MatchGame.m_ReplicationEntitis at offset 0xC0
+    // Type: Dictionary<uint, ReplicationEntity>
+    // Dictionary layout: entries@0x08, count@0x10
+    // ========================================================
+    uint64_t entityDict = 0;
+    if ([mem read:_matchInstance + 0xC0 to:&entityDict size:8] && entityDict) {
+        _entityList = entityDict;
+
+        // Read Dictionary fields
+        uint64_t entries = 0;
+        int32_t count = 0;
+        [mem read:entityDict + 0x08 to:&entries size:8];
+        [mem read:entityDict + 0x10 to:&count size:4];
+
+        [self log:[NSString stringWithFormat:@"m_ReplicationEntitis: 0x%llX (entries=0x%llX count=%d)",
+                    entityDict, entries, count]];
+    } else {
+        // Fallback: scan match instance for entity list heuristic
+        [self log:@"m_ReplicationEntitis not at 0xC0, scanning..."];
         for (int offset = 0x10; offset < 0x200; offset += 8) {
             uint64_t ptr = 0;
-            [[FFMemory shared] readPtr:_matchInstance + offset to:&ptr];
+            [mem read:_matchInstance + offset to:&ptr size:8];
             if (ptr && ptr > 0x100000000) {
-                // Check if it looks like a valid heap pointer
-                // Read count field
-                int32_t count = 0;
-                [[FFMemory shared] read:ptr + OFF_LIST_COUNT to:&count size:4];
-                if (count >= 1 && count <= 200) {
+                int32_t cnt = 0;
+                // Try Dictionary count at +0x10
+                [mem read:ptr + 0x10 to:&cnt size:4];
+                if (cnt >= 1 && cnt <= 500) {
                     _entityList = ptr;
-                    [self log:[NSString stringWithFormat:@"Found entity list at match+0x%X: 0x%llX (count=%d)", offset, ptr, count]];
+                    [self log:[NSString stringWithFormat:@"Found entity dict at match+0x%X: 0x%llX (count=%d)",
+                                offset, ptr, cnt]];
+                    break;
+                }
+                // Try List count at +0x18
+                [mem read:ptr + 0x18 to:&cnt size:4];
+                if (cnt >= 1 && cnt <= 500) {
+                    _entityList = ptr;
+                    [self log:[NSString stringWithFormat:@"Found entity list at match+0x%X: 0x%llX (count=%d)",
+                                offset, ptr, cnt]];
                     break;
                 }
             }
         }
     }
-    
-    // Step 5: Find local player from entity list
+
+    // ========================================================
+    // Step 12: Find local player from entity list
+    // For Dictionary: iterate entries, each entry has value at some offset
+    // ========================================================
     if (_entityList) {
-        uint64_t items = 0;
-        [[FFMemory shared] readPtr:_entityList + OFF_LIST_ITEMS to:&items];
-        if (items) {
-            int32_t count = 0;
-            [[FFMemory shared] read:_entityList + OFF_LIST_COUNT to:&count size:4];
-            
-            // First entity is often local player
-            if (count > 0) {
-                uint64_t firstEntity = 0;
-                [[FFMemory shared] readPtr:items to:&firstEntity];
-                if (firstEntity) {
-                    _localPlayer = firstEntity;
-                    [self log:[NSString stringWithFormat:@"Local player: 0x%llX", _localPlayer]];
+        uint64_t entries = 0;
+        int32_t count = 0;
+        [mem read:_entityList + 0x08 to:&entries size:8];
+        [mem read:_entityList + 0x10 to:&count size:4];
+
+        if (entries && count > 0 && count <= 500) {
+            // Dictionary<uint, ReplicationEntity> entry layout:
+            // Option A (with padding): hashCode(4) next(4) key(4) pad(4) value(8) = 24 bytes
+            // Option B (no padding):   hashCode(4) next(4) key(4) value(8) = 20 bytes
+            // Try 24-byte entries first
+            for (int entrySize = 24; entrySize >= 20 && !_localPlayer; entrySize -= 4) {
+                for (int i = 0; i < count && i < 100; i++) {
+                    uint64_t entryAddr = entries + (uint64_t)i * entrySize;
+                    uint64_t entity = 0;
+                    // value is at entry + (entrySize - 8)
+                    [mem read:entryAddr + (entrySize - 8) to:&entity size:8];
+                    if (entity && entity > 0x100000000) {
+                        // Verify it looks like a valid entity (check Entity.m_CachedTransform at +0x58)
+                        uint64_t transform = 0;
+                        [mem read:entity + OFF_ENTITY_TRANSFORM to:&transform size:8];
+                        if (transform && transform > 0x100000000) {
+                            _localPlayer = entity;
+                            [self log:[NSString stringWithFormat:@"Local player (entry %d): 0x%llX", i, entity]];
+                            break;
+                        }
+                    }
+                }
+            }
+
+            // Fallback: try List layout (items@0x10, count@0x18)
+            if (!_localPlayer) {
+                uint64_t items = 0;
+                int32_t listCount = 0;
+                [mem read:_entityList + 0x10 to:&items size:8];
+                [mem read:_entityList + 0x18 to:&listCount size:4];
+                if (items && listCount > 0 && listCount <= 500) {
+                    uint64_t first = 0;
+                    [mem read:items to:&first size:8];
+                    if (first && first > 0x100000000) {
+                        _localPlayer = first;
+                        [self log:[NSString stringWithFormat:@"Local player (list[0]): 0x%llX", first]];
+                    }
                 }
             }
         }
     }
-    
+
     _resolved = YES;
-    [self log:[NSString stringWithFormat:@"Resolve complete. match=0x%llX list=0x%llX local=0x%llX", 
-          _matchInstance, _entityList, _localPlayer]];
-    
-    return (_matchInstance != 0 || _entityList != 0);
+    [self log:[NSString stringWithFormat:@"Resolve DONE. match=0x%llX list=0x%llX local=0x%llX",
+                _matchInstance, _entityList, _localPlayer]];
+
+    return (_matchInstance != 0);
 }
 
+// ============================================================
+// UPDATE PLAYERS — read entity list and build FFPlayer array
+// ============================================================
 - (NSArray<FFPlayer *> *)updatePlayers {
     NSMutableArray<FFPlayer *> *players = [NSMutableArray array];
-    
+
     if (!_resolved) [self resolve];
     if (!_entityList) return players;
-    
-    // Read List<T>: items@0x10, count@0x18
-    uint64_t items = 0;
+
+    FFMemory *mem = [FFMemory shared];
+
+    // Try Dictionary layout first: entries@0x08, count@0x10
+    uint64_t entries = 0;
     int32_t count = 0;
-    
-    [[FFMemory shared] readPtr:_entityList + OFF_LIST_ITEMS to:&items];
-    [[FFMemory shared] read:_entityList + OFF_LIST_COUNT to:&count size:4];
-    
-    if (count <= 0 || count > 200 || !items) {
-        [self log:[NSString stringWithFormat:@"Invalid entity list: items=0x%llX count=%d", items, count]];
+    [mem read:_entityList + 0x08 to:&entries size:8];
+    [mem read:_entityList + 0x10 to:&count size:4];
+
+    BOOL isDictionary = (entries && count > 0 && count <= 500);
+
+    if (!isDictionary) {
+        // Try List layout: items@0x10, count@0x18
+        [mem read:_entityList + 0x10 to:&entries size:8];
+        [mem read:_entityList + 0x18 to:&count size:4];
+        isDictionary = NO;
+    }
+
+    if (!entries || count <= 0 || count > 500) {
         return players;
     }
-    
-    [self log:[NSString stringWithFormat:@"Reading %d entities from 0x%llX", count, items]];
-    
-    // Each item in List<T> is a pointer (8 bytes on64-bit)
-    for (int i = 0; i < count; i++) {
-        uint64_t entityAddr = 0;
-        [[FFMemory shared] readPtr:items + i * 8 to:&entityAddr];
-        
-        if (entityAddr && entityAddr > 0x100000000) {
-            FFPlayer *p = [FFPlayer new];
-            [p updateFromAddress:entityAddr];
-            
-            if (p.address != _localPlayer) {
-                [players addObject:p];
+
+    [self log:[NSString stringWithFormat:@"Reading %d entities from 0x%llX (%@)",
+                count, entries, isDictionary ? @"Dictionary" : @"List"]];
+
+    if (isDictionary) {
+        // Dictionary<uint, ReplicationEntity> iteration
+        // Entry: hashCode(4) next(4) key(4) [pad(4)] value(8)
+        for (int entrySize = 24; entrySize >= 20; entrySize -= 4) {
+            if (players.count > 0) break; // already found with this size
+
+            for (int i = 0; i < count; i++) {
+                uint64_t entryAddr = entries + (uint64_t)i * entrySize;
+                uint64_t entity = 0;
+                [mem read:entryAddr + (entrySize - 8) to:&entity size:8];
+
+                if (entity && entity > 0x100000000) {
+                    FFPlayer *p = [FFPlayer new];
+                    [p updateFromAddress:entity];
+                    if (p.address && p.address != _localPlayer) {
+                        [players addObject:p];
+                    }
+                }
+            }
+        }
+    } else {
+        // List<T> iteration: each item is a pointer
+        for (int i = 0; i < count; i++) {
+            uint64_t entity = 0;
+            [mem read:entries + (uint64_t)i * 8 to:&entity size:8];
+            if (entity && entity > 0x100000000) {
+                FFPlayer *p = [FFPlayer new];
+                [p updateFromAddress:entity];
+                if (p.address && p.address != _localPlayer) {
+                    [players addObject:p];
+                }
             }
         }
     }
-    
+
     NSLog(@"[GameReader] Found %lu players", (unsigned long)players.count);
     return players;
 }
 
+// ============================================================
+// LOCAL PLAYER
+// ============================================================
 - (FFPlayer *)localPlayer {
-    if (!_localPlayer) {
-        [self resolve];
-    }
+    if (!_localPlayer) [self resolve];
     if (!_localPlayer) return nil;
-    
+
     FFPlayer *p = [FFPlayer new];
     [p updateFromAddress:_localPlayer];
     return p;
@@ -210,53 +523,64 @@
     return [self updatePlayers];
 }
 
+// ============================================================
+// CAMERA MATRIX — heuristic scan for view-projection matrix
+// ============================================================
 - (void)cameraMatrix:(float *)outMatrix {
-    // For external, we need to find camera via pattern scan
-    // Unity Camera.main -> m_CachedCamera -> projectionMatrix
-    
-    // Try to find camera by scanning for typical matrix patterns
-    // View-projection matrix has distinctive values (perspective projection)
-    
-    // Simplified: try to find via singleton pattern
-    uint64_t cameraStr = [[FFMemory shared] findString:"Camera"];
-    if (cameraStr) {
-        uint64_t cameraRef = [[FFMemory shared] findStringRef:"Camera"];
-        if (cameraRef) {
-            uint64_t staticFields = 0;
-            [[FFMemory shared] readPtr:cameraRef + OFF_KLASS_STATIC_FIELDS to:&staticFields];
-            if (staticFields) {
-                // Camera.main is usually first static field
-                uint64_t mainCamera = 0;
-                [[FFMemory shared] readPtr:staticFields to:&mainCamera];
-                if (mainCamera) {
-                    // Read view-projection matrix from camera
-                    // Offset needs to be found - try common Unity offsets
-                    for (int off = 0x200; off < 0x800; off += 4) {
-                        float test[16];
-                        [[FFMemory shared] read:mainCamera + off to:test size:64];
-                        // Check if it looks like a matrix (first element ~1.0 for perspective)
-                        if (fabsf(test[0] - 1.0f) < 0.1f && fabsf(test[5] - 1.0f) < 0.1f) {
-                            memcpy(outMatrix, test, 64);
-                            return;
-                        }
-                    }
-                }
-            }
+    // Try to find camera via GameFacade.CurrentGame or similar
+    // For now, scan memory for a perspective projection matrix pattern
+
+    FFMemory *mem = [FFMemory shared];
+
+    // Find "Camera" string and its class static fields
+    uint64_t camStr = [self scanForPattern:(uint8_t[]){'C','a','m','e','r','a',0}
+                                      mask:"xxxxxx?" length:7
+                                 startAddr:0x100000000ULL endAddr:0x400000000ULL];
+    if (!camStr) return;
+
+    // Search for a pointer to this string in class structures
+    // Then read static_fields and find Camera.main
+    // This is a simplified heuristic
+    uint8_t ptrBytes[8];
+    for (int i = 0; i < 8; i++) ptrBytes[i] = (camStr >> (i * 8)) & 0xFF;
+
+    uint64_t camRef = [self scanForPattern:ptrBytes mask:"????????" length:8
+                                 startAddr:0x100000000ULL endAddr:0x400000000ULL];
+    if (!camRef) return;
+
+    uint64_t staticFields = 0;
+    [mem read:camRef + OFF_KLASS_STATIC_FIELDS to:&staticFields size:8];
+    if (!staticFields) return;
+
+    uint64_t mainCamera = 0;
+    [mem read:staticFields to:&mainCamera size:8];
+    if (!mainCamera) return;
+
+    // Scan for view-projection matrix (first element ~1.0 for perspective)
+    for (int off = 0x200; off < 0x800; off += 4) {
+        float test[16];
+        [mem read:mainCamera + off to:test size:64];
+        if (fabsf(test[0] - 1.0f) < 0.1f && fabsf(test[5] - 1.0f) < 0.1f) {
+            memcpy(outMatrix, test, 64);
+            return;
         }
     }
 }
 
+// ============================================================
+// LOCAL POSITION — read transform position
+// ============================================================
 - (void)localPosition:(float *)outPos {
-    if (_localPlayer) {
-        // Read transform position from local player
-        uint64_t transform = 0;
-        [[FFMemory shared] readPtr:_localPlayer + OFF_BONE_BODY to:&transform];
-        if (transform) {
-            uint64_t go = 0;
-            [[FFMemory shared] readPtr:transform + OFF_GO_TRANSFORM to:&go];
-            if (go) {
-                [[FFMemory shared] read:go + OFF_TRANSFORM_POS to:outPos size:12];
-            }
+    if (!_localPlayer) return;
+
+    FFMemory *mem = [FFMemory shared];
+    uint64_t transform = 0;
+    [mem read:_localPlayer + OFF_ENTITY_TRANSFORM to:&transform size:8];
+    if (transform) {
+        uint64_t go = 0;
+        [mem read:transform + OFF_GO_TRANSFORM to:&go size:8];
+        if (go) {
+            [mem read:go + OFF_TRANSFORM_POS to:outPos size:12];
         }
     }
 }
