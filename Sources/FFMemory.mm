@@ -8,6 +8,20 @@
 #include <sys/sysctl.h>
 
 
+// Forward declarations for dyld structs (iOS SDK doesn't export them)
+struct dyld_image_info_local {
+    const struct mach_header *imageLoadAddress;
+    const char *imageFilePath;
+    uintptr_t imageFileModDate;
+};
+
+struct dyld_all_image_infos_local {
+    uint32_t version;
+    uint32_t infoArrayCount;
+    const struct dyld_image_info_local *infoArray;
+    // ... rest not needed
+};
+
 @implementation FFMemory {
     task_t _task;
     pid_t _pid;
@@ -180,12 +194,12 @@
     }
     
     // Read dyld image list
-    struct dyld_all_image_infos *imageInfos = (struct dyld_all_image_infos *)malloc(sizeof(struct dyld_all_image_infos));
+    struct dyld_all_image_infos_local *imageInfos = (struct dyld_all_image_infos *)malloc(sizeof(struct dyld_all_image_infos_local));
     if (!imageInfos) return 0;
     
     vm_size_t outSize = 0;
     if (vm_read_overwrite(_task, dyldInfo.all_image_info_addr, 
-                          sizeof(struct dyld_all_image_infos), 
+                          sizeof(struct dyld_all_image_infos_local), 
                           (vm_address_t)imageInfos, &outSize) != KERN_SUCCESS) {
         free(imageInfos);
         return 0;
@@ -200,14 +214,14 @@
         return 0;
     }
     
-    struct dyld_image_info *imageArray = (struct dyld_image_info *)malloc(infoCount * sizeof(struct dyld_image_info));
+    struct dyld_image_info_local *imageArray = (struct dyld_image_info *)malloc(infoCount * sizeof(struct dyld_image_info_local));
     if (!imageArray) {
         free(imageInfos);
         return 0;
     }
     
     if (vm_read_overwrite(_task, (vm_address_t)imageInfos->infoArray,
-                          infoCount * sizeof(struct dyld_image_info),
+                          infoCount * sizeof(struct dyld_image_info_local),
                           (vm_address_t)imageArray, &outSize) != KERN_SUCCESS) {
         free(imageArray);
         free(imageInfos);
