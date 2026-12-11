@@ -128,16 +128,16 @@
     //   [24]=tdefOffset, [25]=tdefSize
     //   [26]=imageOffset, [27]=imageSize
     // ========================================================
-    uint32_t hdr[32] = {0};
-    if (![mem read:md to:hdr size:128]) {
+    uint32_t hdr[48] = {0};
+    if (![mem read:md to:hdr size:192]) {
         [self log:@"Cannot read metadata header"];
         return NO;
     }
 
     uint32_t ver    = hdr[1];
     uint32_t strOff = hdr[6],  strSz  = hdr[7];
-    uint32_t tdOff  = hdr[24], tdSz   = hdr[25];
-    uint32_t imgOff = hdr[26], imgSz  = hdr[27];
+    uint32_t tdOff  = hdr[40], tdSz   = hdr[41];   // v24-v31: typeDefinitions
+    uint32_t imgOff = hdr[42], imgSz  = hdr[43];   // v24-v31: images
 
     uint64_t strTable  = md + strOff;
     uint64_t tdTable   = md + tdOff;
