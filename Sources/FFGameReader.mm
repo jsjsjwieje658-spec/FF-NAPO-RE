@@ -30,7 +30,8 @@
 }
 
 - (void)log:(NSString *)msg {
-    [self log:[NSString stringWithFormat:@"%@", msg]];
+    if (!msg) return;
+    NSLog(@"[GameReader] %@", msg);
     if (_logHandler) _logHandler(msg);
 }
 
