@@ -22,12 +22,22 @@
     float _camMatrix[16];
     float _localPos[3];
     BOOL _resolved;
+    // Cached scan results (never rescan these)
+    uint64_t _cachedTypesArray;
+    int32_t  _cachedTdIdx;
+    int32_t  _cachedTdStride;
+    int32_t  _cachedTdCount;
+    BOOL     _cachedTdefInfo;
+    BOOL     _resolving;
 }
 
 + (instancetype)shared {
     static FFGameReader *inst;
     static dispatch_once_t once;
-    dispatch_once(&once, ^{ inst = [self new]; });
+    dispatch_once(&once, ^{
+        inst = [self new];
+        inst->_cachedTdIdx = -1;
+    });
     return inst;
 }
 
@@ -66,7 +76,8 @@
                 break;
             }
         }
-        usleep(200);
+        // Throttle: 1 sleep per 8 chunks (512KB) — ~100x faster full scan
+        if (((addr - start) / chunkSize) % 8 == 0) usleep(100);
     }
     free(buf);
     return result;
@@ -104,6 +115,8 @@
 // ============================================================
 - (BOOL)resolve {
     if (_resolved) return YES;
+    if (_resolving) return NO;   // already scanning on another call
+    _resolving = YES;
 
     FFMemory *mem = [FFMemory shared];
     [self log:@"Resolving via IL2CPP metadata..."];
@@ -111,14 +124,18 @@
     // ========================================================
     // Step 1: Find global-metadata.dat in memory (magic 0xFAB11BAF)
     // ========================================================
-    uint64_t md = [self scanForPattern:(uint8_t[]){0xAF,0x1B,0xB1,0xFA}
-                                  mask:"xxxx" length:4
-                             startAddr:0x100000000ULL endAddr:0x400000000ULL];
+    uint64_t md = _metadataBase;
     if (!md) {
-        [self log:@"Failed to find metadata (0xFAB11BAF)"];
-        return NO;
+        md = [self scanForPattern:(uint8_t[]){0xAF,0x1B,0xB1,0xFA}
+                             mask:"xxxx" length:4
+                        startAddr:0x100000000ULL endAddr:0x400000000ULL];
+        if (!md) {
+            [self log:@"Failed to find metadata (0xFAB11BAF)"];
+            _resolving = NO;
+            return NO;
+        }
+        _metadataBase = md;
     }
-    _metadataBase = md;
     [self log:[NSString stringWithFormat:@"Metadata base: 0x%llX", md]];
 
     // ========================================================
@@ -131,6 +148,7 @@
     uint32_t hdr[48] = {0};
     if (![mem read:md to:hdr size:192]) {
         [self log:@"Cannot read metadata header"];
+        _resolving = NO;
         return NO;
     }
 
@@ -148,6 +166,7 @@
 
     if (ver < 24 || ver > 32 || tdSz == 0 || strSz == 0) {
         [self log:@"Invalid metadata header"];
+        _resolving = NO;
         return NO;
     }
 
@@ -158,6 +177,7 @@
     int32_t gfStrIdx = [self findCStringInRegion:strTable size:strSz name:"GameFacade"];
     if (gfStrIdx < 0) {
         [self log:@"'GameFacade' string not found in metadata"];
+        _resolving = NO;
         return NO;
     }
     [self log:[NSString stringWithFormat:@"GameFacade string idx: %d", gfStrIdx]];
@@ -168,7 +188,10 @@
     // Then find stride where tdefSize / stride == maxEnd
     // ========================================================
     int32_t tdStride = 0, tdCount = 0;
-    {
+    if (_cachedTdefInfo) {
+        tdStride = _cachedTdStride;
+        tdCount = _cachedTdCount;
+    } else {
         int32_t maxEnd = 0;
         int32_t imgCount = (int32_t)(imgSz / 0x28); // image stride = 0x28
         for (int32_t i = 0; i < imgCount; i++) {
@@ -198,9 +221,13 @@
         }
         if (!tdStride) {
             [self log:[NSString stringWithFormat:@"Cannot detect tdef stride (tdSz=%u maxEnd=%d)", tdSz, maxEnd]];
+            _resolving = NO;
             return NO;
         }
         tdCount = (int32_t)(tdSz / tdStride);
+        _cachedTdStride = tdStride;
+        _cachedTdCount = tdCount;
+        _cachedTdefInfo = YES;
     }
     [self log:[NSString stringWithFormat:@"tdef: stride=0x%X count=%d", tdStride, tdCount]];
 
@@ -208,18 +235,22 @@
     // Step 5: Find GameFacade type definition index
     // Type def name index is at offset 0x00 of each entry
     // ========================================================
-    int32_t gfTdIdx = -1;
-    for (int32_t i = 0; i < tdCount; i++) {
-        uint32_t nameIdx = 0;
-        if (![mem read:tdTable + (uint64_t)i * tdStride to:&nameIdx size:4]) continue;
-        if ((int32_t)nameIdx == gfStrIdx) {
-            gfTdIdx = i;
-            break;
-        }
-    }
+    int32_t gfTdIdx = _cachedTdIdx;
     if (gfTdIdx < 0) {
-        [self log:@"GameFacade type definition not found"];
-        return NO;
+        for (int32_t i = 0; i < tdCount; i++) {
+            uint32_t nameIdx = 0;
+            if (![mem read:tdTable + (uint64_t)i * tdStride to:&nameIdx size:4]) continue;
+            if ((int32_t)nameIdx == gfStrIdx) {
+                gfTdIdx = i;
+                break;
+            }
+        }
+        if (gfTdIdx < 0) {
+            [self log:@"GameFacade type definition not found"];
+            _resolving = NO;
+            return NO;
+        }
+        _cachedTdIdx = gfTdIdx;
     }
     [self log:[NSString stringWithFormat:@"GameFacade tdef idx: %d", gfTdIdx]];
 
@@ -229,8 +260,8 @@
     // Located at MetadataRegistration + 0x50 (typeDefinitionsSizesCount)
     // types pointer is at MetadataRegistration + 0x28
     // ========================================================
-    uint64_t typesArray = 0;
-    {
+    uint64_t typesArray = _cachedTypesArray;
+    if (!typesArray) {
         uint64_t needle[2] = {(uint64_t)tdCount, (uint64_t)tdCount};
         uint8_t *nBytes = (uint8_t *)needle;
 
@@ -238,7 +269,7 @@
         uint64_t scanEnd   = 0x400000000ULL;
         size_t chunkSize = 64 * 1024;
         uint8_t *buf = (uint8_t *)malloc(chunkSize);
-        if (!buf) return NO;
+        if (!buf) { _resolving = NO; return NO; }
 
         for (uint64_t addr = scanStart; addr < scanEnd && !typesArray; addr += chunkSize) {
             vm_size_t outSize = 0;
@@ -265,10 +296,12 @@
             usleep(200);
         }
         free(buf);
-    }
-    if (!typesArray) {
-        [self log:@"MetadataRegistration not found"];
-        return NO;
+        if (!typesArray) {
+            [self log:@"MetadataRegistration not found"];
+            _resolving = NO;
+            return NO;
+        }
+        _cachedTypesArray = typesArray;
     }
     [self log:[NSString stringWithFormat:@"Types array: 0x%llX", typesArray]];
 
@@ -279,6 +312,7 @@
     uint64_t gfType = 0;
     if (![mem read:typesArray + (uint64_t)gfTdIdx * 8 to:&gfType size:8] || !gfType) {
         [self log:@"Cannot read GameFacade Il2CppType"];
+        _resolving = NO;
         return NO;
     }
     [self log:[NSString stringWithFormat:@"GameFacade Il2CppType: 0x%llX", gfType]];
@@ -290,6 +324,7 @@
     uint64_t gfClass = 0;
     if (![mem read:gfType to:&gfClass size:8] || !gfClass) {
         [self log:@"Cannot read class pointer from Il2CppType"];
+        _resolving = NO;
         return NO;
     }
     [self log:[NSString stringWithFormat:@"GameFacade class: 0x%llX", gfClass]];
@@ -301,6 +336,7 @@
     uint64_t staticFields = 0;
     if (![mem read:gfClass + 0xB8 to:&staticFields size:8] || !staticFields) {
         [self log:@"Cannot read static_fields from class"];
+        _resolving = NO;
         return NO;
     }
     [self log:[NSString stringWithFormat:@"GameFacade static_fields: 0x%llX", staticFields]];
@@ -312,7 +348,8 @@
     uint64_t currentMatch = 0;
     if (![mem read:staticFields + 0x8 to:&currentMatch size:8] || !currentMatch) {
         [self log:@"CurrentMatchGame is NULL (not in match yet?)"];
-        _resolved = YES;
+        _resolved = YES;      // resolve succeeded structurally; just not in match
+        _resolving = NO;
         return NO;
     }
     _matchInstance = currentMatch;
@@ -417,6 +454,7 @@
     }
 
     _resolved = YES;
+    _resolving = NO;
     [self log:[NSString stringWithFormat:@"Resolve DONE. match=0x%llX list=0x%llX local=0x%llX",
                 _matchInstance, _entityList, _localPlayer]];
 

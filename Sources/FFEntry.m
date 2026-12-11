@@ -337,9 +337,20 @@
 }
 
 - (void)tick {
-    FFGameReader *reader = [FFGameReader shared];
-    NSArray *players = [reader updatePlayers];
-    _playerLabel.text = [NSString stringWithFormat:@"Players: %lu", (unsigned long)players.count];
+    // Heavy memory scanning MUST NOT run on main thread (10s watchdog)
+    static dispatch_queue_t scanQueue;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        scanQueue = dispatch_queue_create("com.napo.esp.scan", DISPATCH_QUEUE_SERIAL);
+    });
+    dispatch_async(scanQueue, ^{
+        FFGameReader *reader = [FFGameReader shared];
+        NSArray *players = [reader updatePlayers];
+        NSUInteger count = players.count;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            self->_playerLabel.text = [NSString stringWithFormat:@"Players: %lu", (unsigned long)count];
+        });
+    });
 }
 
 // ============================================================
