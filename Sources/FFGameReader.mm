@@ -397,42 +397,33 @@ extern "C" void *memmem(const void *haystack, size_t haystackLen,
     // Step 11: Find entity list
     // MatchGame.m_ReplicationEntitis at offset 0xC0
     // Type: Dictionary<uint, ReplicationEntity>
-    // Dictionary layout: entries@0x08, count@0x10
+    // Dictionary: header 0x10 + _entries@0x18 + _count@0x20
     // ========================================================
     uint64_t entityDict = 0;
-    if ([mem read:_matchInstance + 0xC0 to:&entityDict size:8] && entityDict) {
+    [mem read:_matchInstance + 0xC0 to:&entityDict size:8];
+    if (entityDict >= 0x100000000ULL && entityDict <= 0x800000000ULL) {
         _entityList = entityDict;
 
-        // Read Dictionary fields
         uint64_t entries = 0;
         int32_t count = 0;
-        [mem read:entityDict + 0x08 to:&entries size:8];
-        [mem read:entityDict + 0x10 to:&count size:4];
+        [mem read:entityDict + 0x18 to:&entries size:8];
+        [mem read:entityDict + 0x20 to:&count size:4];
 
         [self log:[NSString stringWithFormat:@"m_ReplicationEntitis: 0x%llX (entries=0x%llX count=%d)",
                     entityDict, entries, count]];
     } else {
-        // Fallback: scan match instance for entity list heuristic
+        // Fallback: scan match instance for a dict-like object
         [self log:@"m_ReplicationEntitis not at 0xC0, scanning..."];
         for (int offset = 0x10; offset < 0x200; offset += 8) {
             uint64_t ptr = 0;
             [mem read:_matchInstance + offset to:&ptr size:8];
-            if (ptr && ptr > 0x100000000) {
-                int32_t cnt = 0;
-                // Try Dictionary count at +0x10
-                [mem read:ptr + 0x10 to:&cnt size:4];
-                if (cnt >= 1 && cnt <= 500) {
+            if (ptr > 0x100000000ULL && ptr < 0x800000000ULL) {
+                uint64_t e2 = 0;
+                int32_t c2 = 0;
+                if ([self readDict:ptr entries:&e2 count:&c2]) {
                     _entityList = ptr;
                     [self log:[NSString stringWithFormat:@"Found entity dict at match+0x%X: 0x%llX (count=%d)",
-                                offset, ptr, cnt]];
-                    break;
-                }
-                // Try List count at +0x18
-                [mem read:ptr + 0x18 to:&cnt size:4];
-                if (cnt >= 1 && cnt <= 500) {
-                    _entityList = ptr;
-                    [self log:[NSString stringWithFormat:@"Found entity list at match+0x%X: 0x%llX (count=%d)",
-                                offset, ptr, cnt]];
+                                offset, ptr, c2]];
                     break;
                 }
             }
@@ -452,62 +443,117 @@ extern "C" void *memmem(const void *haystack, size_t haystackLen,
 
 
 // ============================================================
+// Dictionary reader — dump.cs field order with IL2CPP object
+// header (0x10): _buckets@0x10, _entries@0x18, _count@0x20.
+// Device evidence: +0x08=monitor(0), +0x10=_buckets ptr (its low
+// 32 bits were misread as garbage count 801645120).
+// ============================================================
+- (BOOL)readDict:(uint64_t)dict entries:(uint64_t *)entries count:(int32_t *)count {
+    if (!dict || dict < 0x100000000ULL || dict > 0x800000000ULL) return NO;
+    FFMemory *mem = [FFMemory shared];
+    uint64_t e = 0;
+    int32_t c = 0;
+    // Layout A (correct): _entries @+0x18, _count @+0x20
+    [mem read:dict + 0x18 to:&e size:8];
+    [mem read:dict + 0x20 to:&c size:4];
+    if (e >= 0x100000000ULL && e <= 0x800000000ULL && c > 0 && c <= 1000) {
+        *entries = e; *count = c; return YES;
+    }
+    // Layout B (legacy): entries @+0x08, count @+0x10
+    [mem read:dict + 0x08 to:&e size:8];
+    [mem read:dict + 0x10 to:&c size:4];
+    if (e >= 0x100000000ULL && e <= 0x800000000ULL && c > 0 && c <= 1000) {
+        *entries = e; *count = c; return YES;
+    }
+    return NO;
+}
+
+// ============================================================
 // STEP 12 — find local player from entity list (re-runnable)
 // ============================================================
 - (void)resolveLocal {
     FFMemory *mem = [FFMemory shared];
     if (!mem.attached || !_entityList) return;
-    // ========================================================
-    // For Dictionary: iterate entries, each entry has value at some offset
-    // ========================================================
-    if (_entityList) {
-        uint64_t entries = 0;
-        int32_t count = 0;
-        [mem read:_entityList + 0x08 to:&entries size:8];
-        [mem read:_entityList + 0x10 to:&count size:4];
 
-        if (entries && count > 0 && count <= 500) {
-            // Dictionary<uint, ReplicationEntity> entry layout:
-            // Option A (with padding): hashCode(4) next(4) key(4) pad(4) value(8) = 24 bytes
-            // Option B (no padding):   hashCode(4) next(4) key(4) value(8) = 20 bytes
-            // Try 24-byte entries first
-            for (int entrySize = 24; entrySize >= 20 && !_localPlayer; entrySize -= 4) {
-                for (int i = 0; i < count && i < 100; i++) {
-                    uint64_t entryAddr = entries + (uint64_t)i * entrySize;
-                    uint64_t entity = 0;
-                    // value is at entry + (entrySize - 8)
-                    [mem read:entryAddr + (entrySize - 8) to:&entity size:8];
-                    if (entity && entity > 0x100000000) {
-                        // Verify it looks like a valid entity (check Entity.m_CachedTransform at +0x58)
-                        uint64_t transform = 0;
-                        [mem read:entity + OFF_ENTITY_TRANSFORM to:&transform size:8];
-                        if (transform && transform > 0x100000000) {
-                            _localPlayer = entity;
-                            [self log:[NSString stringWithFormat:@"Local player (entry %d): 0x%llX", i, entity]];
-                            break;
-                        }
-                    }
-                }
-            }
-
-            // Fallback: try List layout (items@0x10, count@0x18)
-            if (!_localPlayer) {
-                uint64_t items = 0;
-                int32_t listCount = 0;
-                [mem read:_entityList + 0x10 to:&items size:8];
-                [mem read:_entityList + 0x18 to:&listCount size:4];
-                if (items && listCount > 0 && listCount <= 500) {
-                    uint64_t first = 0;
-                    [mem read:items to:&first size:8];
-                    if (first && first > 0x100000000) {
-                        _localPlayer = first;
-                        [self log:[NSString stringWithFormat:@"Local player (list[0]): 0x%llX", first]];
-                    }
-                }
-            }
-        }
+    // Local player candidates:
+    //  1) MatchGame.m_Match (0x90) -> JMAGGLCNGIG + 0xD8 (single protected Player field)
+    //  2) entity with MainCameraTransform @0x3E8 non-null (camera owner = local)
+    //  3) first entity with valid transform (legacy fallback)
+    uint64_t localCand = 0;
+    uint64_t matchObj = 0;
+    if (_matchInstance &&
+        [mem read:_matchInstance + 0x90 to:&matchObj size:8] &&
+        matchObj > 0x100000000ULL && matchObj < 0x800000000ULL) {
+        [mem read:matchObj + 0xD8 to:&localCand size:8];
+        if (localCand < 0x100000000ULL || localCand > 0x800000000ULL) localCand = 0;
     }
 
+    uint64_t entries = 0;
+    int32_t count = 0;
+    BOOL isDict = [self readDict:_entityList entries:&entries count:&count];
+    if (!isDict) {
+        // List layout: _items@0x10, _size@0x18
+        [mem read:_entityList + 0x10 to:&entries size:8];
+        [mem read:_entityList + 0x18 to:&count size:4];
+        if (entries < 0x100000000ULL || entries > 0x800000000ULL || count <= 0 || count > 1000) return;
+        isDict = NO;
+    }
+
+    uint64_t firstValid = 0;
+    uint64_t camLocal = 0;
+
+    for (int pass = 0; pass < 2 && !_localPlayer; pass++) {
+        int entrySize = (pass == 0) ? 24 : 20;   // Dictionary Entry: try padded then packed
+        if (!isDict) entrySize = 8;              // List: pointer array
+
+        for (int i = 0; i < count && i < 1000; i++) {
+            uint64_t entity = 0;
+            if (isDict) {
+                uint64_t entryAddr = entries + (uint64_t)i * entrySize;
+                [mem read:entryAddr + (entrySize - 8) to:&entity size:8];
+            } else {
+                [mem read:entries + (uint64_t)i * 8 to:&entity size:8];
+            }
+            if (entity < 0x100000000ULL || entity > 0x800000000ULL) continue;
+
+            uint64_t transform = 0;
+            [mem read:entity + OFF_ENTITY_TRANSFORM to:&transform size:8];
+            if (transform < 0x100000000ULL) continue;
+
+            if (!firstValid) firstValid = entity;
+
+            // Candidate 1: exact match with Match's Player field
+            if (localCand && entity == localCand) {
+                _localPlayer = entity;
+                [self log:[NSString stringWithFormat:@"Local player (Match+0xD8): 0x%llX", entity]];
+                break;
+            }
+            // Candidate 2: owns the main camera transform
+            if (!camLocal) {
+                uint64_t cam = 0;
+                [mem read:entity + 0x3E8 to:&cam size:8];
+                if (cam > 0x100000000ULL && cam < 0x800000000ULL) camLocal = entity;
+            }
+        }
+        if (!isDict) break;  // list layout: single pass (entrySize fixed)
+    }
+
+    if (!_localPlayer && localCand) {
+        uint64_t tr = 0;
+        [mem read:localCand + OFF_ENTITY_TRANSFORM to:&tr size:8];
+        if (tr > 0x100000000ULL) {
+            _localPlayer = localCand;
+            [self log:[NSString stringWithFormat:@"Local player (Match+0xD8 direct): 0x%llX", localCand]];
+        }
+    }
+    if (!_localPlayer && camLocal) {
+        _localPlayer = camLocal;
+        [self log:[NSString stringWithFormat:@"Local player (MainCamera): 0x%llX", camLocal]];
+    }
+    if (!_localPlayer && firstValid) {
+        _localPlayer = firstValid;
+        [self log:[NSString stringWithFormat:@"Local player (first entity): 0x%llX", firstValid]];
+    }
 }
 
 // ============================================================
@@ -541,23 +587,18 @@ extern "C" void *memmem(const void *haystack, size_t haystackLen,
 
     if (!_entityList) return players;
 
-    // Try Dictionary layout first: entries@0x08, count@0x10
+    // Dictionary: _entries@0x18, _count@0x20 (header 0x10)
     uint64_t entries = 0;
     int32_t count = 0;
-    [mem read:_entityList + 0x08 to:&entries size:8];
-    [mem read:_entityList + 0x10 to:&count size:4];
-
-    BOOL isDictionary = (entries && count > 0 && count <= 500);
+    BOOL isDictionary = [self readDict:_entityList entries:&entries count:&count];
 
     if (!isDictionary) {
-        // Try List layout: items@0x10, count@0x18
+        // Try List layout: _items@0x10, _size@0x18
         [mem read:_entityList + 0x10 to:&entries size:8];
         [mem read:_entityList + 0x18 to:&count size:4];
-        isDictionary = NO;
-    }
-
-    if (!entries || count <= 0 || count > 500) {
-        return players;
+        if (entries < 0x100000000ULL || entries > 0x800000000ULL || count <= 0 || count > 1000) {
+            return players;
+        }
     }
 
     [self log:[NSString stringWithFormat:@"Reading %d entities from 0x%llX (%@)",
@@ -574,7 +615,10 @@ extern "C" void *memmem(const void *haystack, size_t haystackLen,
                 uint64_t entity = 0;
                 [mem read:entryAddr + (entrySize - 8) to:&entity size:8];
 
-                if (entity && entity > 0x100000000) {
+                if (entity >= 0x100000000ULL && entity <= 0x800000000ULL) {
+                    uint64_t tr = 0;
+                    [mem read:entity + OFF_ENTITY_TRANSFORM to:&tr size:8];
+                    if (tr < 0x100000000ULL) continue;
                     FFPlayer *p = [FFPlayer new];
                     [p updateFromAddress:entity];
                     if (p.address && p.address != _localPlayer) {
@@ -588,7 +632,10 @@ extern "C" void *memmem(const void *haystack, size_t haystackLen,
         for (int i = 0; i < count; i++) {
             uint64_t entity = 0;
             [mem read:entries + (uint64_t)i * 8 to:&entity size:8];
-            if (entity && entity > 0x100000000) {
+            if (entity >= 0x100000000ULL && entity <= 0x800000000ULL) {
+                uint64_t tr = 0;
+                [mem read:entity + OFF_ENTITY_TRANSFORM to:&tr size:8];
+                if (tr < 0x100000000ULL) continue;
                 FFPlayer *p = [FFPlayer new];
                 [p updateFromAddress:entity];
                 if (p.address && p.address != _localPlayer) {
