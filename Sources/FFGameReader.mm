@@ -1049,7 +1049,7 @@ static void FFFloatLine(FFMemory *mem, uint64_t addr, const char *tag, char *out
     // ============================================================
     uint64_t cList[96];  int nList = 0;   // lists 0x158/0x160/0x570
     uint64_t cEnt[64];   int nEnt = 0;    // entity dict (both strides)
-    uint64_t cP148[40];  int nP148 = 0;   // Dictionary<byte,Player>
+    uint64_t cP148[128]; int nP148 = 0;   // Player dicts @match+0x128..0x150
     int src158 = 0, src160 = 0, src570 = 0;
 #define FFPUSH(arr, n, cap, v) do { \
         uint64_t _v = (v); \
@@ -1111,21 +1111,40 @@ static void FFFloatLine(FFMemory *mem, uint64_t addr, const char *tag, char *out
             }
     }
 
-    // Dictionary<byte, Player> @matchObj+0x148 — both strides
+    // Player dicts on the Match object — dump.cs JMAGGLCNGIG has FIVE
+    // Dictionary<id,Player> fields: 0x128, 0x130, 0x140, 0x148, 0x150.
+    // Read ALL of them (0x148 was the only one tried before).
+    int dcnt[5] = {0, 0, 0, 0, 0};
     if (_matchObj) {
-        uint64_t pd = 0;
-        [mem read:_matchObj + 0x148 to:&pd size:8];
-        rawD148 = pd;
-        if (pd >= 0x100000000ULL && pd <= 0x800000000ULL) {
+        const int pdOffs[5] = {0x128, 0x130, 0x140, 0x148, 0x150};
+        for (int d = 0; d < 5; d++) {
+            uint64_t pd = 0;
+            [mem read:_matchObj + pdOffs[d] to:&pd size:8];
+            if (d == 3) rawD148 = pd;
+            if (pd < 0x100000000ULL || pd > 0x800000000ULL) continue;
             uint64_t pe = 0; int32_t pc = 0;
-            if ([self readDict:pd entries:&pe count:&pc] && pe && pc > 0 && pc <= 256) {
-                for (int es = 24; es >= 20; es -= 4)
+            if ([self readDict:pd entries:&pe count:&pc] && pe && pc > 0 && pc <= 512) {
+                dcnt[d] = pc;
+                for (int es = 24; es >= 16; es -= 4)
                     for (int i = 0; i < pc; i++) {
                         uint64_t pl = 0;
                         [mem read:pe + (uint64_t)i * es + (es - 8) to:&pl size:8];
-                        FFPUSH(cP148, nP148, 40, pl);
+                        FFPUSH(cP148, nP148, 128, pl);
                     }
             }
+        }
+    }
+
+    // Second entity dict: m_LReplicationEntitis @MatchGame+0xC8 — count only
+    // (values are LReplicationEntity, not Player klass — diagnostic).
+    int c8cnt = 0;
+    if (_matchInstance) {
+        uint64_t ld = 0;
+        [mem read:_matchInstance + 0xC8 to:&ld size:8];
+        if (ld >= 0x100000000ULL && ld <= 0x800000000ULL) {
+            uint64_t le = 0; int32_t lc = 0;
+            if ([self readDict:ld entries:&le count:&lc] && le && lc > 0 && lc <= 1000)
+                c8cnt = lc;
         }
     }
 
@@ -1339,10 +1358,11 @@ static void FFFloatLine(FFMemory *mem, uint64_t addr, const char *tag, char *out
             }
         }
         [self log:[NSString stringWithFormat:
-            @"→ %lu alive+named / %lu entities (dead=%d name=%d pos=%d dist=%d) | off=0x%X calib=%d%@",
+            @"→ %lu alive+named / %lu entities (dead=%d name=%d pos=%d dist=%d) | off=0x%X calib=%d%@ | d128=%d d130=%d d140=%d d148=%d d150=%d C8=%d",
             (unsigned long)final.count, (unsigned long)players.count,
             skipDead, skipName, skipPos, skipDist,
-            _posOffset, _camCalibrated, hpWatch]];
+            _posOffset, _camCalibrated, hpWatch,
+            dcnt[0], dcnt[1], dcnt[2], dcnt[3], dcnt[4], c8cnt]];
     }
     return final;
 }
