@@ -636,6 +636,68 @@ extern "C" void *memmem(const void *haystack, size_t haystackLen,
         } else {
             [self log:[NSString stringWithFormat:@"Lname: ptr=0x%llX (invalid)", np]];
         }
+
+        // ---- PRI pool dump: Player.get_CurHP reads via m_PRIDataPool@+0x70
+        //      (disassembled from UnityFramework: ldr x19,[this,#0x70] → invoke),
+        //      NOT via PlayerAttributes. Dump every replication var. ----
+        uint64_t pool = 0;
+        [mem read:_localPlayer + 0x70 to:&pool size:8];
+        if (pool > 0x100000000ULL && pool < 0x800000000ULL) {
+            uint64_t items = 0;
+            int32_t maxVar = 0;
+            [mem read:pool + 0x10 to:&items size:8];
+            [mem read:pool + 0x18 to:&maxVar size:4];
+            int32_t alen = 0;
+            if (items > 0x100000000ULL && items < 0x800000000ULL)
+                [mem read:items + 0x18 to:&alen size:4];
+            [self log:[NSString stringWithFormat:
+                @"PRI: pool=0x%llX items=0x%llX maxVar=%d arrLen=%d",
+                pool, items, maxVar, alen]];
+            if (items > 0x100000000ULL && items < 0x800000000ULL && alen > 0 && alen <= 64) {
+                NSMutableString *line = [NSMutableString stringWithString:@"PRIvars:"];
+                for (int i = 0; i < alen; i++) {
+                    uint64_t elem = 0;
+                    [mem read:items + 0x20 + (uint64_t)i * 8 to:&elem size:8];
+                    if (elem < 0x100000000ULL || elem > 0x800000000ULL) continue;
+                    int32_t grp = 0; uint64_t val = 0;
+                    [mem read:elem + 0x10 to:&grp size:4];
+                    [mem read:elem + 0x18 to:&val size:8];
+                    [line appendFormat:@" %d:g%d=%d/%.1f", i, grp,
+                        (int)(int32_t)(val & 0xFFFFFFFF), *(const float *)&val];
+                    if (line.length > 380) { [self log:line]; line = [NSMutableString stringWithString:@"PRIvars+"]; }
+                }
+                [self log:line];
+            }
+        } else {
+            [self log:[NSString stringWithFormat:@"PRI: pool=INVALID 0x%llX (this+0x70)", pool]];
+        }
+
+        // ---- hp pair-candidate scan: PlayerAttributes 0x10..0x160 ----
+        if (attr > 0x100000000ULL && attr < 0x800000000ULL) {
+            int32_t v[80] = {0};
+            [mem read:attr + 0x10 to:v size:320];
+            NSMutableString *sc = [NSMutableString stringWithString:@"LattrScan:"];
+            for (int i = 0; i < 79; i++) {
+                int a = v[i], b = v[i + 1];
+                if (a >= 50 && a <= 20000 && b >= a && b <= 20000)
+                    [sc appendFormat:@" 0x%X=%d/%d", 0x10 + i * 4, a, b];
+            }
+            if (sc.length > 10) [self log:sc];
+        }
+        // ---- hp pair-candidate scan: local Player object 0x10..0x1000 ----
+        {
+            NSMutableString *sc = [NSMutableString stringWithString:@"LobjScan:"];
+            int32_t v[64] = {0};
+            for (int base = 0x10; base < 0x1000; base += 256) {
+                [mem read:_localPlayer + base to:v size:256];
+                for (int i = 0; i < 63; i++) {
+                    int a = v[i], b = v[i + 1];
+                    if (a >= 50 && a <= 20000 && b >= a && b <= 20000)
+                        [sc appendFormat:@" 0x%X=%d/%d", base + i * 4, a, b];
+                }
+            }
+            if (sc.length > 10) [self log:sc];
+        }
     }
 }
 
@@ -665,9 +727,13 @@ static BOOL FFValidTriplet(float x, float y, float z) {
     if (!isfinite(x) || !isfinite(y) || !isfinite(z)) return NO;
     if (fabsf(x) > 2000.f || fabsf(z) > 2000.f) return NO;  // map + lobby islands
     if (y < -200.f || y > 500.f) return NO;                 // terrain/air/sky range
-    // Exclude (0,0,0)-ish and pure unit vectors like (0,0,1)/(0,0,16)
-    if (fabsf(x) < 2.f && fabsf(z) < 2.f) return NO;
-    if (fabsf(y) < 1.f && fabsf(x) < 8.f && fabsf(z) < 8.f) return NO;
+    // Spread: uniform vectors (1,1,1)/(0.75,…) are scale/config, never positions
+    float mn = x < y ? (x < z ? x : z) : (y < z ? y : z);
+    float mx = x > y ? (x > z ? x : z) : (y > z ? y : z);
+    if (mx - mn < 0.5f) return NO;
+    // At least two components ≥1 (kills axis vectors like (0,0,6.9))
+    int big = (fabsf(x) >= 1.f) + (fabsf(y) >= 1.f) + (fabsf(z) >= 1.f);
+    if (big < 2) return NO;
     return YES;
 }
 
@@ -792,11 +858,7 @@ static void FFFloatLine(FFMemory *mem, uint64_t addr, const char *tag, char *out
         for (int n = 0; n < _probeNatN; n++) {
             float t[3];
             if (![mem read:_probeNats[n] + off to:t size:12]) continue;
-            if (!isfinite(t[0]) || !isfinite(t[1]) || !isfinite(t[2])) continue;
-            if (fabsf(t[0]) > 2000.f || fabsf(t[2]) > 2000.f) continue;
-            if (t[1] < -200.f || t[1] > 500.f) continue;
-            float mag = fabsf(t[0]) + fabsf(t[1]) + fabsf(t[2]);
-            if (mag < 0.5f) continue;            // exact-origin rows don't count
+            if (!FFValidTriplet(t[0], t[1], t[2])) continue;
             valid++;
             if (!haveRef) { ref.x=t[0]; ref.y=t[1]; ref.z=t[2]; haveRef=YES; }
             else {
@@ -811,11 +873,7 @@ static void FFFloatLine(FFMemory *mem, uint64_t addr, const char *tag, char *out
         BOOL camOk = NO;
         if (camNat) {
             float c[3];
-            if ([mem read:camNat + off to:c size:12] &&
-                isfinite(c[0]) && isfinite(c[1]) && isfinite(c[2]) &&
-                fabsf(c[0]) <= 2000.f && fabsf(c[2]) <= 2000.f &&
-                c[1] >= -200.f && c[1] <= 500.f &&
-                (fabsf(c[0]) + fabsf(c[1]) + fabsf(c[2])) >= 0.5f) {
+            if ([mem read:camNat + off to:c size:12] && FFValidTriplet(c[0], c[1], c[2])) {
                 camOk = YES;
                 ct.x=c[0]; ct.y=c[1]; ct.z=c[2];
                 score += 20;
@@ -1009,12 +1067,14 @@ static void FFFloatLine(FFMemory *mem, uint64_t addr, const char *tag, char *out
         } \
     } while (0)
 
+    uint64_t rawL[3] = {0, 0, 0}, rawD148 = 0;
     if (_matchObj) {
         const int listOffs[3] = {0x158, 0x160, 0x570};
         int listCnt[3] = {0, 0, 0};
         for (int li = 0; li < 3; li++) {
             uint64_t listObj = 0;
             [mem read:_matchObj + listOffs[li] to:&listObj size:8];
+            rawL[li] = listObj;
             if (listObj < 0x100000000ULL || listObj > 0x800000000ULL) continue;
             uint64_t items = 0; int32_t sz = 0;
             [mem read:listObj + 0x10 to:&items size:8];
@@ -1046,6 +1106,7 @@ static void FFFloatLine(FFMemory *mem, uint64_t addr, const char *tag, char *out
     if (_matchObj) {
         uint64_t pd = 0;
         [mem read:_matchObj + 0x148 to:&pd size:8];
+        rawD148 = pd;
         if (pd >= 0x100000000ULL && pd <= 0x800000000ULL) {
             uint64_t pe = 0; int32_t pc = 0;
             if ([self readDict:pd entries:&pe count:&pc] && pe && pc > 0 && pc <= 256) {
@@ -1105,9 +1166,10 @@ static void FFFloatLine(FFMemory *mem, uint64_t addr, const char *tag, char *out
     if (!_srcLogged && (nList + nEnt + nP148) > 0) {
         _srcLogged = YES;
         [self log:[NSString stringWithFormat:
-            @"psrc: L158=%d L160=%d L570=%d | nList=%d nEnt=%d nP148=%d add=%d klassFail=%d trFail=%d recy=%d noAttr=%d localInSrc=%d klass=0x%llX",
+            @"psrc: L158=%d L160=%d L570=%d | nList=%d nEnt=%d nP148=%d add=%d klassFail=%d trFail=%d recy=%d noAttr=%d localInSrc=%d klass=0x%llX | raw158=0x%llX raw160=0x%llX raw570=0x%llX raw148=0x%llX",
             src158, src160, src570, nList, nEnt, nP148,
-            added, klassFail, trFail, recycled, noAttr, localSeen, _playerKlass]];
+            added, klassFail, trFail, recycled, noAttr, localSeen, _playerKlass,
+            rawL[0], rawL[1], rawL[2], rawD148]];
     }
 
     // Calibrate AFTER loops: needs _probeNats (multi-entity distinctness)
@@ -1128,8 +1190,11 @@ static void FFFloatLine(FFMemory *mem, uint64_t addr, const char *tag, char *out
             skipDead++;
             if (samples < 2) { samples++;
                 [self log:[NSString stringWithFormat:
-                    @"skip dead: hp=%d max=%d name=%@ attr=0x%llX",
-                    p.hp, p.maxHp, p.name ?: @"(nil)", p.address]];
+                    @"skip dead: hp=%d max=%d name=%@ attr=0x%llX nmp=0x%llX",
+                    p.hp, p.maxHp, p.name ?: @"(nil)", p.address,
+                    ({ uint64_t _n = 0;
+                       [[FFMemory shared] read:p.address + OFF_PLAYER_NAME to:&_n size:8];
+                       _n; })]];
                 // Raw ints around the HP fields — proves whether hp sits
                 // at 0xE4/0xE8 or the offset is wrong (match-time check)
                 uint64_t attr = 0;
