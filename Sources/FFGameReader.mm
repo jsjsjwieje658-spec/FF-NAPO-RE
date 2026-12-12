@@ -823,7 +823,7 @@ static void FFFloatLine(FFMemory *mem, uint64_t addr, const char *tag, char *out
     if (_lastCalibAt && nowT - _lastCalibAt < 5.0) return;
     _lastCalibAt = nowT;
     _calibAttempts++;
-    BOOL verbose = (_calibAttempts <= 2);
+    BOOL verbose = YES;   // calibrate runs ONLY pre-lock — full diag every try
     FFMemory *mem = [FFMemory shared];
 
     // Stale persisted offsets from lobby scoring are garbage — clear once.
@@ -899,6 +899,10 @@ static void FFFloatLine(FFMemory *mem, uint64_t addr, const char *tag, char *out
             FFFloatLine(mem, _probeNats[0], "E0 flt", fl, sizeof(fl));
             [self log:[NSString stringWithUTF8String:fl]];
         }
+        if (_probeNatN > 2) {
+            FFFloatLine(mem, _probeNats[1], "E1 flt", fl, sizeof(fl));
+            [self log:[NSString stringWithUTF8String:fl]];
+        }
         if (camNat) {
             FFFloatLine(mem, camNat, "C flt", fl, sizeof(fl));
             [self log:[NSString stringWithUTF8String:fl]];
@@ -914,14 +918,16 @@ static void FFFloatLine(FFMemory *mem, uint64_t addr, const char *tag, char *out
     // distinct positions so repeated config vectors can't win.
     const float kCamMaxD2 = 1000.f * 1000.f;
     int cBestOff = 0, cBestScore = 0, cBestN = 0;
+    int rawBestOff = 0, rawBestN = 0;   // pre-camera-filter diagnostic
     char ctop[160]; int ctn = snprintf(ctop, sizeof(ctop), "ctop:");
     for (int off = FF_PROBE_START; off <= 0x1F4; off += FF_PROBE_STEP) {
-        int validN = 0, distinctN = 0;
+        int rawN = 0, validN = 0, distinctN = 0;
         float sX[6], sZ[6]; int nSeen = 0;
         for (int n = 0; n < _probeNatN; n++) {
             float c3[3];
             if (![mem read:_probeNats[n] + off to:c3 size:12]) continue;
             if (!FFValidTriplet(c3[0], c3[1], c3[2])) continue;
+            rawN++;
             float dx = c3[0] - _camPos.x, dy = c3[1] - _camPos.y,
                   dz = c3[2] - _camPos.z;
             if (dx * dx + dy * dy + dz * dz > kCamMaxD2) continue;
@@ -935,6 +941,7 @@ static void FFFloatLine(FFMemory *mem, uint64_t addr, const char *tag, char *out
                 sX[nSeen] = c3[0]; sZ[nSeen] = c3[2]; nSeen++; distinctN++;
             }
         }
+        if (rawN > rawBestN) { rawBestN = rawN; rawBestOff = off; }
         if (validN < 2 || distinctN < 2) continue;
         int score = validN * 10 + distinctN * 10;
         if (score > cBestScore) {
@@ -1032,8 +1039,8 @@ static void FFFloatLine(FFMemory *mem, uint64_t addr, const char *tag, char *out
     // 5 s. Never permanently give up: entering a match re-triggers this
     // and locks the real class-layout offsets.
     [self log:[NSString stringWithFormat:
-        @"CALIB wait (try %d): no camera-plausible triplet (scalar best=0x%X score=%d)",
-        _calibAttempts, bestOff, bestScore]];
+        @"CALIB wait (try %d): no camera-plausible triplet (raw=0x%X:%d scalar=0x%X score=%d)",
+        _calibAttempts, rawBestOff, rawBestN, bestOff, bestScore]];
 }
 
 
