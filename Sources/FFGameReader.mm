@@ -46,6 +46,9 @@ extern "C" void *memmem(const void *haystack, size_t haystackLen,
     int      _posOffZ;            // scattered layout: x@_posOffset y@_posOffY z@_posOffZ
     int      _posOffY;
     FFVector3 _camPos;            // native camera world position (calibrated)
+    uint64_t _camNat;             // camera transform native (per-tick refresh)
+    int      _camPosOff;          // offset where the camera position lives
+    NSString *_localName;         // local player's name (world-avatar match)
     BOOL     _camCalibrated;      // per-match calibration done
     BOOL     _posProbeLogged;     // probe dump once per match
     float    _screenW, _screenH;  // app screen (projection target)
@@ -639,6 +642,10 @@ extern "C" void *memmem(const void *haystack, size_t haystackLen,
             } else {
                 [self log:[NSString stringWithFormat:@"Lname: ptr=0x%llX len=%d (bad)", np, len]];
             }
+            // Store full name — the in-match world avatar carries the same
+            // name (roster local's own transform has no position).
+            NSString *lns = [mem readIL2CPPString:np];
+            if (lns.length >= 1 && lns.length <= 64) _localName = lns;
         } else {
             [self log:[NSString stringWithFormat:@"Lname: ptr=0x%llX (invalid)", np]];
         }
@@ -733,15 +740,33 @@ extern "C" void *memmem(const void *haystack, size_t haystackLen,
     return v;
 }
 
-// Best-effort runtime klass name (probe name ptr slots +0x10..+0x28).
+// Best-effort runtime klass name: Il2CppClass.name is a plain C string
+// (char* into metadata), NOT an il2cpp String — run77 kfn=?/? came from
+// reading it as readIL2CPPString. Probe pointer slots +0x10..+0x30, then
+// validate as an identifier-ish C string.
 static NSString *FFKlassName(FFMemory *mem, uint64_t k) {
     if (!k || k < 0x100000000ULL || k > 0x800000000ULL) return nil;
-    for (int off = 0x10; off <= 0x28; off += 8) {
+    for (int off = 0x10; off <= 0x30; off += 8) {
         uint64_t p = 0;
         [mem read:k + (uint64_t)off to:&p size:8];
         if (p < 0x100000000ULL || p > 0x800000000ULL) continue;
-        NSString *s = [mem readIL2CPPString:p];
-        if (s.length >= 1 && s.length <= 40) return s;
+        char buf[48] = {0};
+        if (![mem read:p to:buf size:47]) continue;
+        size_t L = strnlen(buf, 47);
+        if (L < 2 || L > 40) continue;
+        BOOL ok = ((buf[0] >= 'A' && buf[0] <= 'Z') ||
+                   (buf[0] >= 'a' && buf[0] <= 'z') || buf[0] == '_');
+        for (size_t i = 0; ok && i < L; i++) {
+            char c = buf[i];
+            if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                  (c >= '0' && c <= '9') || c == '_' || c == '.' ||
+                  c == '`' || c == '+'))
+                ok = NO;
+        }
+        if (ok) {
+            buf[L] = 0;
+            return [NSString stringWithUTF8String:buf];
+        }
     }
     return nil;
 }
@@ -774,6 +799,21 @@ static BOOL FFValidTriplet(float x, float y, float z) {
     float mx = x > y ? (x > z ? x : z) : (y > z ? y : z);
     if (mx - mn < 0.5f) return NO;
     // At least two components ≥1 (kills axis vectors like (0,0,6.9))
+    int big = (fabsf(x) >= 1.f) + (fabsf(y) >= 1.f) + (fabsf(z) >= 1.f);
+    if (big < 2) return NO;
+    return YES;
+}
+
+// WIDE variant for the entity offset scan: camera altitude in-match can
+// reach ~1500 (aircraft, run77 cam y=1102) so y caps at 2000; axis bound
+// 5000 kills pointer-bits-as-float (~42000 this session, ~2400 earlier).
+static BOOL FFValidTripletW(float x, float y, float z) {
+    if (!isfinite(x) || !isfinite(y) || !isfinite(z)) return NO;
+    if (fabsf(x) > 5000.f || fabsf(z) > 5000.f) return NO;
+    if (y < -200.f || y > 2000.f) return NO;
+    float mn = x < y ? (x < z ? x : z) : (y < z ? y : z);
+    float mx = x > y ? (x > z ? x : z) : (y > z ? y : z);
+    if (mx - mn < 0.5f) return NO;
     int big = (fabsf(x) >= 1.f) + (fabsf(y) >= 1.f) + (fabsf(z) >= 1.f);
     if (big < 2) return NO;
     return YES;
@@ -852,39 +892,10 @@ static void FFFloatLine(FFMemory *mem, uint64_t addr, const char *tag, char *out
         }
     }
 
-    // --- CAMERA WORLD POSITION FIRST — every candidate offset is
-    // validated against this. Pointer fields read as float (~1900-2500,
-    // run74 x=0x28) sit far from the camera; real positions don't.
-    _camPos.x = 0; _camPos.y = 0; _camPos.z = 0;
-    if (camNat) {
-        for (int off = 0x10; off <= 0x3F4 && _camPos.y == 0.f; off += 4) {
-            float c[3];
-            if (![mem read:camNat + off to:c size:12]) continue;
-            if (FFValidTriplet(c[0], c[1], c[2]) &&
-                c[1] >= 1.f && c[1] <= 150.f) {
-                _camPos.x = c[0]; _camPos.y = c[1]; _camPos.z = c[2];
-            }
-        }
-    }
-    if (_camPos.y == 0.f) {
+    if (!camNat) {
         [self log:[NSString stringWithFormat:
-            @"CALIB: waiting camera native/triplet (try %d)", _calibAttempts]];
+            @"CALIB: waiting camera native (try %d)", _calibAttempts]];
         return;
-    }
-    // Camera-movement detector: a gameplay camera changes between tries;
-    // a static scene/prefab camera never does (run73/74/75 all froze at
-    // -49.5,18.9,-11.9 across sessions).
-    {
-        static float sCamX = 1e9f, sCamY = 1e9f, sCamZ = 1e9f;
-        if (sCamX < 1e8f &&
-            (fabsf(sCamX - _camPos.x) > 0.05f ||
-             fabsf(sCamY - _camPos.y) > 0.05f ||
-             fabsf(sCamZ - _camPos.z) > 0.05f)) {
-            [self log:[NSString stringWithFormat:
-                @"cam moved: (%.1f,%.1f,%.1f) → (%.1f,%.1f,%.1f)",
-                sCamX, sCamY, sCamZ, _camPos.x, _camPos.y, _camPos.z]];
-        }
-        sCamX = _camPos.x; sCamY = _camPos.y; sCamZ = _camPos.z;
     }
 
     // --- ensure local's native is among the probe set (dedup) ---
@@ -940,28 +951,21 @@ static void FFFloatLine(FFMemory *mem, uint64_t addr, const char *tag, char *out
         }
     }
 
-    // --- A) CONTIGUOUS triplet scan — (o, o+4, o+8) as (x,y,z) on the
-    // SAME native, validated against the CAMERA position. Pointer fields
-    // read as float (~1900-2500 → run74 wrongly locked x=0x28) fail
-    // FFValidTriplet axis bounds AND camera distance; config vectors
-    // (1,1,1) fail spread. Real positions (run73 D0/D4/D8 =
-    // -5.4/12.3/79.5) sit near the camera. Require >=2 natives with
-    // distinct positions so repeated config vectors can't win.
-    const float kCamMaxD2 = 1000.f * 1000.f;
+    // --- A) entity offset scan — WIDE validity first, camera AFTER:
+    // (o,o+4,o+8) on the SAME native must form a plausible world position
+    // (|x|,|z|<=5000, y in [-200,2000] for aircraft altitude, spread,
+    // big>=2) on >=2 natives with distinct positions. Pointer-bits
+    // (~42000 run77) die on the 5000 bound; config vectors on spread.
     int cBestOff = 0, cBestScore = 0, cBestN = 0;
-    int rawBestOff = 0, rawBestN = 0;   // pre-camera-filter diagnostic
+    int rawBestOff = 0, rawBestN = 0;
     char ctop[160]; int ctn = snprintf(ctop, sizeof(ctop), "ctop:");
     for (int off = FF_PROBE_START; off <= 0x3F4; off += FF_PROBE_STEP) {
-        int rawN = 0, validN = 0, distinctN = 0;
+        int validN = 0, distinctN = 0;
         float sX[6], sZ[6]; int nSeen = 0;
         for (int n = 0; n < _probeNatN; n++) {
             float c3[3];
             if (![mem read:_probeNats[n] + off to:c3 size:12]) continue;
-            if (!FFValidTriplet(c3[0], c3[1], c3[2])) continue;
-            rawN++;
-            float dx = c3[0] - _camPos.x, dy = c3[1] - _camPos.y,
-                  dz = c3[2] - _camPos.z;
-            if (dx * dx + dy * dy + dz * dz > kCamMaxD2) continue;
+            if (!FFValidTripletW(c3[0], c3[1], c3[2])) continue;
             validN++;
             BOOL dup = NO;
             for (int s = 0; s < nSeen; s++)
@@ -972,7 +976,7 @@ static void FFFloatLine(FFMemory *mem, uint64_t addr, const char *tag, char *out
                 sX[nSeen] = c3[0]; sZ[nSeen] = c3[2]; nSeen++; distinctN++;
             }
         }
-        if (rawN > rawBestN) { rawBestN = rawN; rawBestOff = off; }
+        if (validN > rawBestN) { rawBestN = validN; rawBestOff = off; }
         if (validN < 2 || distinctN < 2) continue;
         int score = validN * 10 + distinctN * 10;
         if (score > cBestScore) {
@@ -984,15 +988,72 @@ static void FFFloatLine(FFMemory *mem, uint64_t addr, const char *tag, char *out
     if (verbose) [self log:[NSString stringWithUTF8String:ctop]];
 
     if (cBestOff > 0) {
-        _posOffset = cBestOff;
-        _posOffY = cBestOff + 4;
-        _posOffZ = cBestOff + 8;
-        _camCalibrated = YES;
-        [self log:[NSString stringWithFormat:
-            @"CALIB OK: x=0x%X y=0x%X z=0x%X score=%d validN=%d cam=(%.1f,%.1f,%.1f)",
-            _posOffset, _posOffY, _posOffZ, cBestScore, cBestN,
-            _camPos.x, _camPos.y, _camPos.z]];
-        return;
+        // Camera position: SAME offset on the camera transform (same Unity
+        // Transform class -> same layout; run77 entity offset 0x58 ==
+        // camera position offset 0x58). Coupled read avoids the shifted-
+        // window bug (aircraft y=1102 exceeded the old y<=150 cap and the
+        // scan grabbed the neighbouring window).
+        float cam[3] = {0, 0, 0};
+        int camOff = 0;
+        if ([mem read:camNat + (uint64_t)cBestOff to:cam size:12] &&
+            isfinite(cam[0]) && isfinite(cam[1]) && isfinite(cam[2]) &&
+            cam[1] >= 1.f && cam[1] <= 2000.f &&
+            fabsf(cam[0]) <= 5000.f && fabsf(cam[2]) <= 5000.f) {
+            camOff = cBestOff;
+        } else {
+            // Fallback: legacy ascending window scan (states where the
+            // camera layout differs from the chosen entity offset).
+            for (int off = 0x10; off <= 0x3F4 && !camOff; off += 4) {
+                float c[3];
+                if (![mem read:camNat + (uint64_t)off to:c size:12]) continue;
+                if (isfinite(c[0]) && isfinite(c[1]) && isfinite(c[2]) &&
+                    c[1] >= 1.f && c[1] <= 2000.f &&
+                    fabsf(c[0]) <= 5000.f && fabsf(c[2]) <= 5000.f) {
+                    cam[0] = c[0]; cam[1] = c[1]; cam[2] = c[2];
+                    camOff = off;
+                }
+            }
+        }
+        if (!camOff) {
+            [self log:[NSString stringWithFormat:
+                @"CALIB wait (try %d): camera window invalid @0x%X",
+                _calibAttempts, cBestOff]];
+            return;
+        }
+        // Distance recount vs the TRUE camera (<=2000 — kills leftover
+        // pointer triplets, keeps aircraft ground/air entities).
+        int validN = 0, distinctN = 0;
+        float sX[6], sZ[6]; int nSeen = 0;
+        for (int n = 0; n < _probeNatN; n++) {
+            float c3[3];
+            if (![mem read:_probeNats[n] + cBestOff to:c3 size:12]) continue;
+            if (!FFValidTripletW(c3[0], c3[1], c3[2])) continue;
+            float dx = c3[0] - cam[0], dy = c3[1] - cam[1], dz = c3[2] - cam[2];
+            if (dx * dx + dy * dy + dz * dz > 2000.f * 2000.f) continue;
+            validN++;
+            BOOL dup = NO;
+            for (int s = 0; s < nSeen; s++)
+                if (fabsf(sX[s] - c3[0]) < 2.f && fabsf(sZ[s] - c3[2]) < 2.f) {
+                    dup = YES; break;
+                }
+            if (!dup && nSeen < 6) {
+                sX[nSeen] = c3[0]; sZ[nSeen] = c3[2]; nSeen++; distinctN++;
+            }
+        }
+        if (validN >= 2 && distinctN >= 2) {
+            _posOffset = cBestOff;
+            _posOffY = cBestOff + 4;
+            _posOffZ = cBestOff + 8;
+            _camPos.x = cam[0]; _camPos.y = cam[1]; _camPos.z = cam[2];
+            _camNat = camNat;
+            _camPosOff = camOff;
+            _camCalibrated = YES;
+            [self log:[NSString stringWithFormat:
+                @"CALIB OK: x=0x%X y=0x%X z=0x%X score=%d validN=%d cam=(%.1f,%.1f,%.1f)@0x%X",
+                _posOffset, _posOffY, _posOffZ, cBestScore, validN,
+                _camPos.x, _camPos.y, _camPos.z, camOff]];
+            return;
+        }
     }
 
     // --- B) scalar scoring — ranks scattered candidates (top: line) ---
@@ -1026,45 +1087,6 @@ static void FFFloatLine(FFMemory *mem, uint64_t addr, const char *tag, char *out
             tn += snprintf(top + tn, sizeof(top) - tn, " %X=%d", off, score);
     }
     if (verbose) [self log:[NSString stringWithUTF8String:top]];
-
-    // --- B2) SCATTERED fallback: x@bestOff y@{0x108,0x10C} z@zOff,
-    // camera-validated on >=2 natives (same bar as contiguous) ---
-    if (bestOff > 0 && zOff > 0 && zOff != bestOff) {
-        const int yCands[2] = {0x108, 0x10C};
-        for (int yi = 0; yi < 2; yi++) {
-            int validN = 0, distinctN = 0;
-            float sX[6], sZ[6]; int nSeen = 0;
-            for (int n = 0; n < _probeNatN; n++) {
-                float c3[3] = {0, 0, 0};
-                if (![mem read:_probeNats[n] + bestOff to:&c3[0] size:4]) continue;
-                if (![mem read:_probeNats[n] + (uint64_t)yCands[yi] to:&c3[1] size:4]) continue;
-                if (![mem read:_probeNats[n] + zOff to:&c3[2] size:4]) continue;
-                if (!FFValidTriplet(c3[0], c3[1], c3[2])) continue;
-                float dx = c3[0] - _camPos.x, dy = c3[1] - _camPos.y,
-                      dz = c3[2] - _camPos.z;
-                if (dx * dx + dy * dy + dz * dz > kCamMaxD2) continue;
-                validN++;
-                BOOL dup = NO;
-                for (int s = 0; s < nSeen; s++)
-                    if (fabsf(sX[s] - c3[0]) < 2.f && fabsf(sZ[s] - c3[2]) < 2.f) {
-                        dup = YES; break;
-                    }
-                if (!dup && nSeen < 6) {
-                    sX[nSeen] = c3[0]; sZ[nSeen] = c3[2]; nSeen++; distinctN++;
-                }
-            }
-            if (validN < 2 || distinctN < 2) continue;
-            _posOffset = bestOff;
-            _posOffY = yCands[yi];
-            _posOffZ = zOff;
-            _camCalibrated = YES;
-            [self log:[NSString stringWithFormat:
-                @"CALIB OK (scatter): x=0x%X y=0x%X z=0x%X validN=%d cam=(%.1f,%.1f,%.1f)",
-                _posOffset, _posOffY, _posOffZ, validN,
-                _camPos.x, _camPos.y, _camPos.z]];
-            return;
-        }
-    }
 
     // Nothing plausible yet (lobby / entities not in world) — RETRY every
     // 5 s. Never permanently give up: entering a match re-triggers this
@@ -1145,6 +1167,11 @@ static void FFFloatLine(FFMemory *mem, uint64_t addr, const char *tag, char *out
             _entityList = 0;
             _localPlayer = 0;
             _camCalibrated = NO;
+            _camNat = 0;
+            _camPosOff = 0;
+            _posOffset = 0;
+            _posOffY = 0;
+            _posOffZ = 0;
             _posProbeLogged = NO;
             _lastCalibAt = 0;
             _calibAttempts = 0;
@@ -1153,6 +1180,32 @@ static void FFFloatLine(FFMemory *mem, uint64_t addr, const char *tag, char *out
             _srcLogged = NO;
             _resolved = NO;   // re-run (fast: class/static/tdef all cached)
             if (![self resolve]) return players;
+        }
+    }
+
+    // Per-tick camera refresh — the gameplay camera moves (run77 cam went
+    // lobby → aircraft). Read position at the calibrated camera offset.
+    if (_camCalibrated && _camNat && _camPosOff > 0) {
+        float c[3];
+        if ([mem read:_camNat + (uint64_t)_camPosOff to:c size:12] &&
+            isfinite(c[0]) && isfinite(c[1]) && isfinite(c[2]) &&
+            c[1] >= 1.f && c[1] <= 2000.f &&
+            fabsf(c[0]) <= 5000.f && fabsf(c[2]) <= 5000.f) {
+            static float sCX = 1e9f, sCY = 1e9f, sCZ = 1e9f;
+            static CFAbsoluteTime sCLog = 0;
+            if (sCX < 1e8f &&
+                (fabsf(sCX - c[0]) > 0.5f || fabsf(sCY - c[1]) > 0.5f ||
+                 fabsf(sCZ - c[2]) > 0.5f)) {
+                CFAbsoluteTime n2 = CFAbsoluteTimeGetCurrent();
+                if (n2 - sCLog > 8.0) {
+                    sCLog = n2;
+                    [self log:[NSString stringWithFormat:
+                        @"cam moved: (%.1f,%.1f,%.1f) → (%.1f,%.1f,%.1f)",
+                        sCX, sCY, sCZ, c[0], c[1], c[2]]];
+                }
+            }
+            sCX = c[0]; sCY = c[1]; sCZ = c[2];
+            _camPos.x = c[0]; _camPos.y = c[1]; _camPos.z = c[2];
         }
     }
 
@@ -1310,6 +1363,7 @@ static void FFFloatLine(FFMemory *mem, uint64_t addr, const char *tag, char *out
     // ---- validate every candidate: klass == Player klass, transform,
     //      recycle, attr; cross-source dupes die on players-array scan ----
     int klassFail = 0, trFail = 0, recycled = 0, noAttr = 0, added = 0;
+    int worldAcc = 0;   // accepted via world-name gate (non-Player klass)
     BOOL localSeen = NO;
     uint64_t kfail[4]; int nkf = 0;   // distinct rejected klasses (diag)
     uint64_t ksub[4];  int nks = 0;   // klasses accepted as Player-subclass
@@ -1318,6 +1372,7 @@ static void FFFloatLine(FFMemory *mem, uint64_t addr, const char *tag, char *out
         int n = (src == 0) ? nList : (src == 1) ? nEnt : nP148;
         for (int ci = 0; ci < n; ci++) {
             uint64_t entity = arr[ci];
+            BOOL fromWorld = NO;   // accepted via world-name gate (skip attr)
             if (entity == _localPlayer) { localSeen = YES; continue; }
             BOOL dup = NO;
             for (FFPlayer *q in players) if (q.address == entity) { dup = YES; break; }
@@ -1343,7 +1398,24 @@ static void FFFloatLine(FFMemory *mem, uint64_t addr, const char *tag, char *out
                             }
                         }
                     }
-                    if (!accepted) { klassFail++; continue; }
+                    if (!accepted) {
+                        // WORLD-ACCEPT: in-match avatars live in the entity
+                        // dict under NON-Player klasses (run77 klassFail=22/24
+                        // while their transforms carry the real positions at
+                        // 0x58). Gate = a real player name on a known offset.
+                        uint64_t np = 0;
+                        NSString *wn = nil;
+                        const int nOffs[5] = {0x498, 0x490, 0x520, 0x460, 0x468};
+                        for (int ni = 0; ni < 5 && !wn; ni++) {
+                            if ([mem read:entity + (uint64_t)nOffs[ni] to:&np size:8] &&
+                                np > 0x100000000ULL && np < 0x800000000ULL) {
+                                NSString *s = [mem readIL2CPPString:np];
+                                if (s.length >= 2 && s.length <= 64) wn = s;
+                            }
+                        }
+                        if (wn) { accepted = YES; worldAcc++; fromWorld = YES; }
+                        else { klassFail++; continue; }
+                    }
                 }
             }
             uint64_t tr = 0;
@@ -1352,9 +1424,12 @@ static void FFFloatLine(FFMemory *mem, uint64_t addr, const char *tag, char *out
             uint8_t recycle = 0;
             [mem readU8:entity + OFF_ENTITY_RECYCLE to:&recycle];
             if (recycle) { recycled++; continue; }
-            uint64_t attr = 0;
-            [mem read:entity + OFF_PLAYER_ATTR to:&attr size:8];
-            if (attr < 0x100000000ULL || attr > 0x800000000ULL) { noAttr++; continue; }
+            if (!fromWorld) {
+                // attr@0x768 is a Player field — meaningless on world klasses
+                uint64_t attr = 0;
+                [mem read:entity + OFF_PLAYER_ATTR to:&attr size:8];
+                if (attr < 0x100000000ULL || attr > 0x800000000ULL) { noAttr++; continue; }
+            }
             // Reserve 2 probe slots for backup (world-entity) natives:
             // roster players may have NO world position in-match (run75)
             // while entity-dict transforms do — calibrate needs those.
@@ -1487,6 +1562,12 @@ static void FFFloatLine(FFMemory *mem, uint64_t addr, const char *tag, char *out
             continue;
         }
         p.worldPos = wp;
+        // Local avatar = the world entity carrying OUR name (roster local's
+        // own transform is empty in-match — run77 L flt had no position).
+        if (_localName.length && p.name.length &&
+            [p.name isEqualToString:_localName]) {
+            _localPos[0] = wp.x; _localPos[1] = wp.y; _localPos[2] = wp.z;
+        }
         FFVector3 hp3 = wp; hp3.y = wp.y + 1.6f;
         FFVector3 cp3 = wp; cp3.y = wp.y + 1.15f;
         p.headPos = hp3;
@@ -1549,9 +1630,9 @@ static void FFFloatLine(FFMemory *mem, uint64_t addr, const char *tag, char *out
             }
         }
         [self log:[NSString stringWithFormat:
-            @"→ %lu alive+named / %lu entities (dead=%d name=%d pos=%d dist=%d) | off=0x%X calib=%d%@ | d128=%d d130=%d d140=%d d148=%d d150=%d C8=%d",
+            @"→ %lu alive+named / %lu entities (dead=%d name=%d pos=%d dist=%d w=%d) | off=0x%X calib=%d%@ | d128=%d d130=%d d140=%d d148=%d d150=%d C8=%d",
             (unsigned long)final.count, (unsigned long)players.count,
-            skipDead, skipName, skipPos, skipDist,
+            skipDead, skipName, skipPos, skipDist, worldAcc,
             _posOffset, _camCalibrated, hpWatch,
             dcnt[0], dcnt[1], dcnt[2], dcnt[3], dcnt[4], c8cnt]];
     }
@@ -1571,8 +1652,14 @@ static void FFFloatLine(FFMemory *mem, uint64_t addr, const char *tag, char *out
     FFVector3 wp = [self readWorldPos:_localPlayer];
     if (wp.x != 0 || wp.y != 0 || wp.z != 0) {
         p.worldPos = wp;
-        FFVector3 h = wp; h.y = wp.y + 1.6f;
-        FFVector3 c = wp; c.y = wp.y + 1.15f;
+    } else if (_localPos[0] != 0 || _localPos[1] != 0 || _localPos[2] != 0) {
+        // roster transform empty in-match → world avatar position (name match)
+        wp.x = _localPos[0]; wp.y = _localPos[1]; wp.z = _localPos[2];
+        p.worldPos = wp;
+    }
+    if (p.worldPos.x != 0 || p.worldPos.y != 0 || p.worldPos.z != 0) {
+        FFVector3 h = p.worldPos; h.y = p.worldPos.y + 1.6f;
+        FFVector3 c = p.worldPos; c.y = p.worldPos.y + 1.15f;
         p.headPos = h;
         p.chestPos = c;
     }
