@@ -156,6 +156,22 @@
 @end
 
 // ============================================================
+// FFSystemWindow — TrollSpeed/Fl0rk system-window trick:
+// UIWindow with _isSystemWindow=YES is composited by the
+// WindowServer ABOVE all apps → ESP visible while Free Fire is
+// foreground (our process stays alive via location background).
+// ============================================================
+@interface FFSystemWindow : UIWindow
+@end
+@implementation FFSystemWindow
++ (BOOL)_isSystemWindow { return YES; }
+- (BOOL)_isWindowServerHostingManaged { return NO; }
+- (BOOL)_isSecure { return YES; }
+- (BOOL)_shouldCreateContextAsSecure { return YES; }
+- (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event { return nil; }
+@end
+
+// ============================================================
 // FFOverlay — singleton window manager
 // ============================================================
 
@@ -181,24 +197,22 @@
         
         CGRect screen = [UIScreen mainScreen].bounds;
         
-        // Create overlay window (separate from main app window)
-        self->_window = [[UIWindow alloc] initWithFrame:screen];
+        // SYSTEM window (TrollSpeed trick) → renders over Free Fire even
+        // when our app is backgrounded. Not made key: no touch stealing.
+        self->_window = [[FFSystemWindow alloc] initWithFrame:screen];
         self->_window.windowLevel = UIWindowLevelStatusBar + 100;
         self->_window.backgroundColor = [UIColor clearColor];
         self->_window.userInteractionEnabled = NO; // passthrough touches
-        
+
         self->_view = [[FFOverlayView alloc] initWithFrame:screen];
         self->_view.backgroundColor = [UIColor clearColor];
         self->_view.opaque = NO;
         self->_view.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-        
+
         [self->_window addSubview:self->_view];
-        [self->_window makeKeyAndVisible];
-        
-        // Restore key window to app
-        // (our main window becomes key again automatically)
-        
-        NSLog(@"[Overlay] Shown");
+        self->_window.hidden = NO;   // visible WITHOUT becoming key
+
+        NSLog(@"[Overlay] Shown (system window)");
     });
 }
 

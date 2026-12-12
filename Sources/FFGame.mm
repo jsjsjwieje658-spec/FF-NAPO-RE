@@ -3,6 +3,7 @@
 #import "FFCore.h"
 #import "FFMemory.h"
 #import "FFOffsets.h"
+#import "FFGameReader.h"
 #include <math.h>
 #include <string.h>
 
@@ -32,12 +33,46 @@ static int32_t FFRepI(FFMemory *mem, uint64_t elem) {
     if (addr == 0) { self.alive = NO; return; }
     FFMemory *mem = [FFMemory shared];
 
-    // Name — validity gate: loot/vehicles are NOT Player objects, their
-    // +0x498 is garbage → readIL2CPPString fails/empty → filtered by caller.
+    // Name — OriginalNickName@0x498 works for LOCAL but reads 1-char/nil
+    // for other players (run74). When weak (<2 chars) try sibling string
+    // fields: 0x490 (protected), 0x520/0x460/0x468 (property backings).
     uint64_t namePtr = 0;
     NSString *name = nil;
     if ([mem readPtr:addr + OFF_PLAYER_NAME to:&namePtr] && namePtr)
         name = [mem readIL2CPPString:namePtr];
+    if (name.length < 2) {
+        static const int altOffs[4] = {0x490, 0x520, 0x460, 0x468};
+        NSString *best = nil;
+        int bestOff = 0;
+        for (int i = 0; i < 4; i++) {
+            uint64_t p = 0;
+            if (![mem readPtr:addr + (uint64_t)altOffs[i] to:&p] || !p) continue;
+            if (p < 0x100000000ULL || p > 0x800000000ULL) continue;
+            NSString *s = [mem readIL2CPPString:p];
+            if (s.length < 2 || s.length > 20) continue;
+            if ([s rangeOfString:@"_"].location != NSNotFound) continue;
+            if ([s hasPrefix:@"TXT"] || [s hasPrefix:@"UI"] || [s hasPrefix:@"txt"]) continue;
+            if (!best || s.length > best.length) { best = s; bestOff = altOffs[i]; }
+        }
+        if (best) {
+            static BOOL sNameTryLogged = NO;
+            if (!sNameTryLogged) {
+                sNameTryLogged = YES;
+                NSString *c[5]; int co[5] = {0x498, 0x490, 0x520, 0x460, 0x468};
+                for (int i = 0; i < 5; i++) {
+                    uint64_t p = 0; c[i] = @"-";
+                    if ([mem readPtr:addr + (uint64_t)co[i] to:&p] && p > 0x100000000ULL)
+                        c[i] = [mem readIL2CPPString:p] ?: @"(nil)";
+                }
+                NSString *line = [NSString stringWithFormat:
+                    @"nameTry: 498=%@ 490=%@ 520=%@ 460=%@ 468=%@ → off0x%X",
+                    c[0], c[1], c[2], c[3], c[4], bestOff];
+                void (^h)(NSString *) = [FFGameReader shared].logHandler;
+                if (h) h(line); else NSLog(@"[FF] %@", line);
+            }
+            name = best;
+        }
+    }
     self.name = name;
 
     int32_t team = 0;
