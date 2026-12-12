@@ -52,7 +52,9 @@ extern "C" void *memmem(const void *haystack, size_t haystackLen,
     int      _localTeam;          // local player team id
     CFAbsoluteTime _lastCalibAt;  // calibrate retry throttle (5 s)
     int      _calibAttempts;      // per-match attempt counter (verbose ≤2, give up at 3)
-    uint64_t _probeNats[6];       // player native transforms (collected each tick)
+    uint64_t _probeNats[6];       // native transforms (collected each tick)
+    int      _probeSrc[6];        // 0=list 1=entity-dict 2=player-dict 3=local 4=backup(dict)
+    uint64_t _probeEnt[6];        // managed entity each probe came from
     int      _probeNatN;
     uint64_t _playerKlass;        // il2CppClass* of local (== Player klass filter)
     uint64_t _matchObj;           // JMAGGLCNGIG (Match+0x90): holds List<Player>s
@@ -780,7 +782,7 @@ static BOOL FFValidTriplet(float x, float y, float z) {
 // Wide probe: EVERY 4 bytes from 0x10 to 0x1FC (the old 0x10-step list
 // skipped 0x38/0x48/0x58… — the real position may sit between).
 #define FF_PROBE_START 0x10
-#define FF_PROBE_END   0x1FC
+#define FF_PROBE_END   0x3F4
 #define FF_PROBE_STEP  4
 #define FF_PROBE_N     (((FF_PROBE_END) - (FF_PROBE_START)) / (FF_PROBE_STEP) + 1)
 
@@ -798,7 +800,7 @@ static void FFHexLine(FFMemory *mem, uint64_t addr, const char *tag, char *out, 
 static void FFFloatLine(FFMemory *mem, uint64_t addr, const char *tag, char *out, size_t outSz) {
     int n = snprintf(out, outSz, "%s:", tag);
     int shown = 0;
-    for (int off = 0x10; off <= 0x1FC && n < (int)outSz - 18; off += 4) {
+    for (int off = 0x10; off <= 0x3FC && n < (int)outSz - 18; off += 4) {
         float v = 0;
         if (![mem read:addr + off to:&v size:4]) continue;
         if (!isfinite(v) || fabsf(v) < 0.0001f || fabsf(v) > 1e7f) continue;
@@ -855,7 +857,7 @@ static void FFFloatLine(FFMemory *mem, uint64_t addr, const char *tag, char *out
     // run74 x=0x28) sit far from the camera; real positions don't.
     _camPos.x = 0; _camPos.y = 0; _camPos.z = 0;
     if (camNat) {
-        for (int off = 0x10; off <= 0x1F4 && _camPos.y == 0.f; off += 4) {
+        for (int off = 0x10; off <= 0x3F4 && _camPos.y == 0.f; off += 4) {
             float c[3];
             if (![mem read:camNat + off to:c size:12]) continue;
             if (FFValidTriplet(c[0], c[1], c[2]) &&
@@ -869,6 +871,21 @@ static void FFFloatLine(FFMemory *mem, uint64_t addr, const char *tag, char *out
             @"CALIB: waiting camera native/triplet (try %d)", _calibAttempts]];
         return;
     }
+    // Camera-movement detector: a gameplay camera changes between tries;
+    // a static scene/prefab camera never does (run73/74/75 all froze at
+    // -49.5,18.9,-11.9 across sessions).
+    {
+        static float sCamX = 1e9f, sCamY = 1e9f, sCamZ = 1e9f;
+        if (sCamX < 1e8f &&
+            (fabsf(sCamX - _camPos.x) > 0.05f ||
+             fabsf(sCamY - _camPos.y) > 0.05f ||
+             fabsf(sCamZ - _camPos.z) > 0.05f)) {
+            [self log:[NSString stringWithFormat:
+                @"cam moved: (%.1f,%.1f,%.1f) → (%.1f,%.1f,%.1f)",
+                sCamX, sCamY, sCamZ, _camPos.x, _camPos.y, _camPos.z]];
+        }
+        sCamX = _camPos.x; sCamY = _camPos.y; sCamZ = _camPos.z;
+    }
 
     // --- ensure local's native is among the probe set (dedup) ---
     uint64_t lTr = 0, lNat = 0;
@@ -879,7 +896,11 @@ static void FFFloatLine(FFMemory *mem, uint64_t addr, const char *tag, char *out
             BOOL dup = NO;
             for (int d = 0; d < _probeNatN; d++)
                 if (_probeNats[d] == lNat) { dup = YES; break; }
-            if (!dup) _probeNats[_probeNatN++] = lNat;
+            if (!dup) {
+                _probeSrc[_probeNatN] = 3;
+                _probeEnt[_probeNatN] = _localPlayer;
+                _probeNats[_probeNatN++] = lNat;
+            }
         }
     }
     if (_probeNatN == 0) {
@@ -890,9 +911,19 @@ static void FFFloatLine(FFMemory *mem, uint64_t addr, const char *tag, char *out
     [self log:[NSString stringWithFormat:
         @"chain: %d natives Ltr=0x%llX Lnat=0x%llX Cnat=0x%llX (try %d)",
         _probeNatN, lTr, lNat, camNat, _calibAttempts]];
+    {
+        NSMutableString *ps = [NSMutableString stringWithFormat:@"probe:"];
+        for (int d = 0; d < _probeNatN; d++) {
+            uint64_t k = 0;
+            if (_probeEnt[d]) [mem read:_probeEnt[d] to:&k size:8];
+            [ps appendFormat:@" [%d]s%d e=0x%llX k=0x%llX",
+                d, _probeSrc[d], _probeEnt[d], k];
+        }
+        [self log:ps];
+    }
 
     if (verbose && lNat) {
-        char fl[560];
+        char fl[1200];
         FFFloatLine(mem, lNat, "L flt", fl, sizeof(fl));
         [self log:[NSString stringWithUTF8String:fl]];
         if (_probeNatN > 1) {
@@ -920,7 +951,7 @@ static void FFFloatLine(FFMemory *mem, uint64_t addr, const char *tag, char *out
     int cBestOff = 0, cBestScore = 0, cBestN = 0;
     int rawBestOff = 0, rawBestN = 0;   // pre-camera-filter diagnostic
     char ctop[160]; int ctn = snprintf(ctop, sizeof(ctop), "ctop:");
-    for (int off = FF_PROBE_START; off <= 0x1F4; off += FF_PROBE_STEP) {
+    for (int off = FF_PROBE_START; off <= 0x3F4; off += FF_PROBE_STEP) {
         int rawN = 0, validN = 0, distinctN = 0;
         float sX[6], sZ[6]; int nSeen = 0;
         for (int n = 0; n < _probeNatN; n++) {
@@ -1162,6 +1193,7 @@ static void FFFloatLine(FFMemory *mem, uint64_t addr, const char *tag, char *out
                 count, entries, isDictionary ? @"Dictionary" : @"List"]];
     _probeNatN = 0;   // refill each tick for calibrate
     uint64_t backupNats[6]; int nBackup = 0;  // dict natives — merged AFTER players
+    uint64_t backupEnts[6] = {0, 0, 0, 0, 0, 0};
 
     // ============================================================
     // PLAYER COLLECTION — multi-source (dump-verified JMAGGLCNGIG):
@@ -1228,7 +1260,10 @@ static void FFFloatLine(FFMemory *mem, uint64_t addr, const char *tag, char *out
                             BOOL dup = NO;
                             for (int d = 0; d < nBackup; d++)
                                 if (backupNats[d] == nat) { dup = YES; break; }
-                            if (!dup) backupNats[nBackup++] = nat;
+                            if (!dup) {
+                            backupEnts[nBackup] = pl;
+                            backupNats[nBackup++] = nat;
+                        }
                         }
                     }
                 }
@@ -1320,14 +1355,21 @@ static void FFFloatLine(FFMemory *mem, uint64_t addr, const char *tag, char *out
             uint64_t attr = 0;
             [mem read:entity + OFF_PLAYER_ATTR to:&attr size:8];
             if (attr < 0x100000000ULL || attr > 0x800000000ULL) { noAttr++; continue; }
-            if (_probeNatN < 6) {
+            // Reserve 2 probe slots for backup (world-entity) natives:
+            // roster players may have NO world position in-match (run75)
+            // while entity-dict transforms do — calibrate needs those.
+            if (_probeNatN < 4) {
                 uint64_t nat2 = 0;
                 [mem read:tr + OFF_MANAGED_CACHED_PTR to:&nat2 size:8];
                 if (nat2 > 0x100000000ULL && nat2 < 0x800000000ULL) {
                     BOOL ndup = NO;
                     for (int d = 0; d < _probeNatN; d++)
                         if (_probeNats[d] == nat2) { ndup = YES; break; }
-                    if (!ndup) _probeNats[_probeNatN++] = nat2;
+                    if (!ndup) {
+                        _probeSrc[_probeNatN] = src;
+                        _probeEnt[_probeNatN] = entity;
+                        _probeNats[_probeNatN++] = nat2;
+                    }
                 }
             }
             FFPlayer *p = [FFPlayer new];
@@ -1354,7 +1396,11 @@ static void FFFloatLine(FFMemory *mem, uint64_t addr, const char *tag, char *out
         BOOL dup = NO;
         for (int d = 0; d < _probeNatN; d++)
             if (_probeNats[d] == backupNats[b]) { dup = YES; break; }
-        if (!dup) _probeNats[_probeNatN++] = backupNats[b];
+        if (!dup) {
+            _probeSrc[_probeNatN] = 4;
+            _probeEnt[_probeNatN] = backupEnts[b];
+            _probeNats[_probeNatN++] = backupNats[b];
+        }
     }
 
     // Calibrate AFTER loops: needs _probeNats (multi-entity distinctness)
