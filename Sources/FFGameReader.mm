@@ -52,6 +52,9 @@ extern "C" void *memmem(const void *haystack, size_t haystackLen,
     int      _calibAttempts;      // per-match attempt counter (verbose ≤2, give up at 3)
     uint64_t _probeNats[6];       // player native transforms (collected each tick)
     int      _probeNatN;
+    uint64_t _playerKlass;        // il2CppClass* of local (== Player klass filter)
+    uint64_t _matchObj;           // JMAGGLCNGIG (Match+0x90): holds List<Player>s
+    BOOL     _srcLogged;          // per-match player-source stats emitted
 }
 
 + (instancetype)shared {
@@ -523,6 +526,7 @@ extern "C" void *memmem(const void *haystack, size_t haystackLen,
         [mem read:matchObj + 0xD8 to:&localCand size:8];
         if (localCand < 0x100000000ULL || localCand > 0x800000000ULL) localCand = 0;
     }
+    _matchObj = (matchObj > 0x100000000ULL && matchObj < 0x800000000ULL) ? matchObj : 0;
 
     uint64_t entries = 0;
     int32_t count = 0;
@@ -589,6 +593,49 @@ extern "C" void *memmem(const void *haystack, size_t haystackLen,
     if (!_localPlayer && firstValid) {
         _localPlayer = firstValid;
         [self log:[NSString stringWithFormat:@"Local player (first entity): 0x%llX", firstValid]];
+    }
+
+    // ---- Local = known Player instance: capture klass + prove hp/name offsets ----
+    if (_localPlayer && !_playerKlass) {
+        uint64_t k = 0;
+        [mem read:_localPlayer to:&k size:8];
+        if (k > 0x100000000ULL && k < 0x800000000ULL) {
+            _playerKlass = k;
+            [self log:[NSString stringWithFormat:@"Lklass=0x%llX (Player filter)", k]];
+        }
+        // Raw ints around hp: attr+0xC0..+0xF4 (hp 0xE4 / max 0xE8 per dump)
+        uint64_t attr = 0;
+        [mem read:_localPlayer + OFF_PLAYER_ATTR to:&attr size:8];
+        if (attr > 0x100000000ULL && attr < 0x800000000ULL) {
+            int32_t raw[14] = {0};
+            [mem read:attr + 0xC0 to:raw size:56];
+            [self log:[NSString stringWithFormat:
+                @"Lattr=0x%llX C0-D8: %d %d %d %d %d %d %d | DC-F4: %d %d %d %d %d %d %d",
+                attr, raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6],
+                raw[7], raw[8], raw[9], raw[10], raw[11], raw[12], raw[13]]];
+        } else {
+            [self log:[NSString stringWithFormat:@"Lattr=INVALID 0x%llX", attr]];
+        }
+        // Name proof: Player.OriginalNickName@0x498 must be an IL2CPP string
+        uint64_t np = 0;
+        [mem read:_localPlayer + OFF_PLAYER_NAME to:&np size:8];
+        if (np > 0x100000000ULL && np < 0x800000000ULL) {
+            int32_t len = 0;
+            [mem read:np + 0x10 to:&len size:4];
+            if (len > 0 && len <= 64) {
+                int n = len < 32 ? len : 32;
+                uint16_t chars[32] = {0};
+                [mem read:np + 0x14 to:chars size:(size_t)n * 2];
+                char ascii[33] = {0};
+                for (int i = 0; i < n; i++)
+                    ascii[i] = (chars[i] >= 32 && chars[i] < 127) ? (char)chars[i] : '?';
+                [self log:[NSString stringWithFormat:@"Lname: len=%d str=%s", len, ascii]];
+            } else {
+                [self log:[NSString stringWithFormat:@"Lname: ptr=0x%llX len=%d (bad)", np, len]];
+            }
+        } else {
+            [self log:[NSString stringWithFormat:@"Lname: ptr=0x%llX (invalid)", np]];
+        }
     }
 }
 
@@ -896,6 +943,9 @@ static void FFFloatLine(FFMemory *mem, uint64_t addr, const char *tag, char *out
             _posProbeLogged = NO;
             _lastCalibAt = 0;
             _calibAttempts = 0;
+            _playerKlass = 0;
+            _matchObj = 0;
+            _srcLogged = NO;
             _resolved = NO;   // re-run (fast: class/static/tdef all cached)
             if (![self resolve]) return players;
         }
@@ -938,84 +988,126 @@ static void FFFloatLine(FFMemory *mem, uint64_t addr, const char *tag, char *out
                 count, entries, isDictionary ? @"Dictionary" : @"List"]];
     _probeNatN = 0;   // refill each tick for calibrate
 
+    // ============================================================
+    // PLAYER COLLECTION — multi-source (dump-verified JMAGGLCNGIG):
+    //   List<Player> @+0x158 / +0x160 / +0x570 and Dictionary<byte,
+    //   Player> @+0x148 on the Match object (Match+0x90); entity
+    //   Dictionary<uint,ReplicationEntity> as third source. Separate
+    //   bounded arrays so a garbage source cannot starve the others;
+    //   validation accepts ONLY klass == local player's klass.
+    // ============================================================
+    uint64_t cList[96];  int nList = 0;   // lists 0x158/0x160/0x570
+    uint64_t cEnt[64];   int nEnt = 0;    // entity dict (both strides)
+    uint64_t cP148[40];  int nP148 = 0;   // Dictionary<byte,Player>
+    int src158 = 0, src160 = 0, src570 = 0;
+#define FFPUSH(arr, n, cap, v) do { \
+        uint64_t _v = (v); \
+        if (_v >= 0x100000000ULL && _v <= 0x800000000ULL && (n) < (cap)) { \
+            BOOL _d = NO; \
+            for (int _i = 0; _i < (n); _i++) if ((arr)[_i] == _v) { _d = YES; break; } \
+            if (!_d) (arr)[(n)++] = _v; \
+        } \
+    } while (0)
+
+    if (_matchObj) {
+        const int listOffs[3] = {0x158, 0x160, 0x570};
+        int listCnt[3] = {0, 0, 0};
+        for (int li = 0; li < 3; li++) {
+            uint64_t listObj = 0;
+            [mem read:_matchObj + listOffs[li] to:&listObj size:8];
+            if (listObj < 0x100000000ULL || listObj > 0x800000000ULL) continue;
+            uint64_t items = 0; int32_t sz = 0;
+            [mem read:listObj + 0x10 to:&items size:8];
+            [mem read:listObj + 0x18 to:&sz size:4];
+            if (items < 0x100000000ULL || items > 0x800000000ULL || sz <= 0 || sz > 100) continue;
+            for (int i = 0; i < sz; i++) {
+                uint64_t pl = 0;
+                [mem read:items + 0x20 + (uint64_t)i * 8 to:&pl size:8];
+                if (pl >= 0x100000000ULL && pl <= 0x800000000ULL) {
+                    FFPUSH(cList, nList, 96, pl);
+                    listCnt[li]++;
+                }
+            }
+        }
+        src158 = listCnt[0]; src160 = listCnt[1]; src570 = listCnt[2];
+    }
+
+    // Entity Dictionary<uint, ReplicationEntity> — both strides
     if (isDictionary) {
-        // Dictionary<uint, ReplicationEntity> iteration
-        // Entry: hashCode(4) next(4) key(4) [pad(4)] value(8)
-        for (int entrySize = 24; entrySize >= 20; entrySize -= 4) {
-            if (players.count > 0) break; // already found with this size
-
+        for (int es = 24; es >= 20; es -= 4)
             for (int i = 0; i < count; i++) {
-                uint64_t entryAddr = entries + (uint64_t)i * entrySize;
-                uint64_t entity = 0;
-                [mem read:entryAddr + (entrySize - 8) to:&entity size:8];
+                uint64_t pl = 0;
+                [mem read:entries + (uint64_t)i * es + (es - 8) to:&pl size:8];
+                FFPUSH(cEnt, nEnt, 64, pl);
+            }
+    }
 
-                if (entity >= 0x100000000ULL && entity <= 0x800000000ULL) {
-                    uint64_t tr = 0;
-                    [mem read:entity + OFF_ENTITY_TRANSFORM to:&tr size:8];
-                    if (tr < 0x100000000ULL) continue;
-                    // Pre-filter: recycled entities out
-                    uint8_t recycle = 0;
-                    [mem readU8:entity + OFF_ENTITY_RECYCLE to:&recycle];
-                    if (recycle) continue;
-                    // Pre-filter: only Player-class objects have PlayerAttributes* here
-                    uint64_t attr = 0;
-                    [mem read:entity + OFF_PLAYER_ATTR to:&attr size:8];
-                    if (attr < 0x100000000ULL || attr > 0x800000000ULL) continue;
-                    // Collect native transform for calibrate (up to 6)
-                    if (_probeNatN < 6) {
-                        uint64_t tr2 = 0, nat2 = 0;
-                        [mem read:entity + OFF_ENTITY_TRANSFORM to:&tr2 size:8];
-                        if (tr2 > 0x100000000ULL && tr2 < 0x800000000ULL)
-                            [mem read:tr2 + OFF_MANAGED_CACHED_PTR to:&nat2 size:8];
-                        if (nat2 > 0x100000000ULL && nat2 < 0x800000000ULL) {
-                            BOOL dup = NO;
-                            for (int d = 0; d < _probeNatN; d++)
-                                if (_probeNats[d] == nat2) { dup = YES; break; }
-                            if (!dup) _probeNats[_probeNatN++] = nat2;
-                        }
+    // Dictionary<byte, Player> @matchObj+0x148 — both strides
+    if (_matchObj) {
+        uint64_t pd = 0;
+        [mem read:_matchObj + 0x148 to:&pd size:8];
+        if (pd >= 0x100000000ULL && pd <= 0x800000000ULL) {
+            uint64_t pe = 0; int32_t pc = 0;
+            if ([self readDict:pd entries:&pe count:&pc] && pe && pc > 0 && pc <= 256) {
+                for (int es = 24; es >= 20; es -= 4)
+                    for (int i = 0; i < pc; i++) {
+                        uint64_t pl = 0;
+                        [mem read:pe + (uint64_t)i * es + (es - 8) to:&pl size:8];
+                        FFPUSH(cP148, nP148, 40, pl);
                     }
-                    FFPlayer *p = [FFPlayer new];
-                    [p updateFromAddress:entity];
-                    if (p.address && p.address != _localPlayer) {
-                        [players addObject:p];
-                    }
-                }
             }
         }
-    } else {
-        // List<T> iteration: each item is a pointer
-        for (int i = 0; i < count; i++) {
-            uint64_t entity = 0;
-            [mem read:entries + (uint64_t)i * 8 to:&entity size:8];
-            if (entity >= 0x100000000ULL && entity <= 0x800000000ULL) {
-                uint64_t tr = 0;
-                [mem read:entity + OFF_ENTITY_TRANSFORM to:&tr size:8];
-                if (tr < 0x100000000ULL) continue;
-                uint8_t recycle = 0;
-                [mem readU8:entity + OFF_ENTITY_RECYCLE to:&recycle];
-                if (recycle) continue;
-                uint64_t attr = 0;
-                [mem read:entity + OFF_PLAYER_ATTR to:&attr size:8];
-                if (attr < 0x100000000ULL || attr > 0x800000000ULL) continue;
-                if (_probeNatN < 6) {
-                    uint64_t tr2 = 0, nat2 = 0;
-                    [mem read:entity + OFF_ENTITY_TRANSFORM to:&tr2 size:8];
-                    if (tr2 > 0x100000000ULL && tr2 < 0x800000000ULL)
-                        [mem read:tr2 + OFF_MANAGED_CACHED_PTR to:&nat2 size:8];
-                    if (nat2 > 0x100000000ULL && nat2 < 0x800000000ULL) {
-                        BOOL dup = NO;
-                        for (int d = 0; d < _probeNatN; d++)
-                            if (_probeNats[d] == nat2) { dup = YES; break; }
-                        if (!dup) _probeNats[_probeNatN++] = nat2;
-                    }
-                }
-                FFPlayer *p = [FFPlayer new];
-                [p updateFromAddress:entity];
-                if (p.address && p.address != _localPlayer) {
-                    [players addObject:p];
+    }
+
+    // ---- validate every candidate: klass == Player klass, transform,
+    //      recycle, attr; cross-source dupes die on players-array scan ----
+    int klassFail = 0, trFail = 0, recycled = 0, noAttr = 0, added = 0;
+    BOOL localSeen = NO;
+    for (int src = 0; src < 3; src++) {
+        uint64_t *arr = (src == 0) ? cList : (src == 1) ? cEnt : cP148;
+        int n = (src == 0) ? nList : (src == 1) ? nEnt : nP148;
+        for (int ci = 0; ci < n; ci++) {
+            uint64_t entity = arr[ci];
+            if (entity == _localPlayer) { localSeen = YES; continue; }
+            BOOL dup = NO;
+            for (FFPlayer *q in players) if (q.address == entity) { dup = YES; break; }
+            if (dup) continue;
+            if (_playerKlass) {
+                uint64_t k = 0;
+                [mem read:entity to:&k size:8];
+                if (k != _playerKlass) { klassFail++; continue; }
+            }
+            uint64_t tr = 0;
+            [mem read:entity + OFF_ENTITY_TRANSFORM to:&tr size:8];
+            if (tr < 0x100000000ULL || tr > 0x800000000ULL) { trFail++; continue; }
+            uint8_t recycle = 0;
+            [mem readU8:entity + OFF_ENTITY_RECYCLE to:&recycle];
+            if (recycle) { recycled++; continue; }
+            uint64_t attr = 0;
+            [mem read:entity + OFF_PLAYER_ATTR to:&attr size:8];
+            if (attr < 0x100000000ULL || attr > 0x800000000ULL) { noAttr++; continue; }
+            if (_probeNatN < 6) {
+                uint64_t nat2 = 0;
+                [mem read:tr + OFF_MANAGED_CACHED_PTR to:&nat2 size:8];
+                if (nat2 > 0x100000000ULL && nat2 < 0x800000000ULL) {
+                    BOOL ndup = NO;
+                    for (int d = 0; d < _probeNatN; d++)
+                        if (_probeNats[d] == nat2) { ndup = YES; break; }
+                    if (!ndup) _probeNats[_probeNatN++] = nat2;
                 }
             }
+            FFPlayer *p = [FFPlayer new];
+            [p updateFromAddress:entity];
+            if (p.address) { [players addObject:p]; added++; }
         }
+    }
+
+    if (!_srcLogged && (nList + nEnt + nP148) > 0) {
+        _srcLogged = YES;
+        [self log:[NSString stringWithFormat:
+            @"psrc: L158=%d L160=%d L570=%d | nList=%d nEnt=%d nP148=%d add=%d klassFail=%d trFail=%d recy=%d noAttr=%d localInSrc=%d klass=0x%llX",
+            src158, src160, src570, nList, nEnt, nP148,
+            added, klassFail, trFail, recycled, noAttr, localSeen, _playerKlass]];
     }
 
     // Calibrate AFTER loops: needs _probeNats (multi-entity distinctness)
