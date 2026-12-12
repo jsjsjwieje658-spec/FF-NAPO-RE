@@ -214,10 +214,24 @@
     [cfg save];
 }
 
+// Location keep-alive — requested ONLY when Aimbot is turned on (iOS
+// requires the permission dialog for background execution; asking at
+// Start annoyed users who only want ESP).
+- (void)ensureLocationKeepAlive {
+    if (_locMgr) return;
+    _locMgr = [CLLocationManager new];
+    [_locMgr requestWhenInUseAuthorization];
+    [_locMgr startUpdatingLocation];
+    [self log:@"Aimbot ON → location keep-alive requested (iOS requirement for background)" level:@"OK"];
+}
+
 - (void)toggleChanged:(UISwitch *)sender {
     FFConfig *cfg = [FFConfig shared];
     if (sender == _espSw) cfg.espEnabled = sender.on;
-    if (sender == _aimSw) cfg.aimEnabled = sender.on;
+    if (sender == _aimSw) {
+        cfg.aimEnabled = sender.on;
+        if (sender.on) [self ensureLocationKeepAlive];
+    }
     if (sender == _snapSw) cfg.espSnapline = sender.on;
     if (sender == _hpSw) cfg.espHealth = sender.on;
     if (sender == _nameSw) cfg.espName = sender.on;
@@ -284,14 +298,6 @@
     // Start cheat
     [[FFCheat shared] start];
 
-    // Background keep-alive (same as startScan — aim must survive app switch)
-    if (!_locMgr) {
-        _locMgr = [CLLocationManager new];
-        [_locMgr requestWhenInUseAuthorization];
-        [_locMgr startUpdatingLocation];
-        [self log:@"Location keep-alive ON (aim works in background)" level:@"OK"];
-    }
-
     if (!_timer) {
         _timer = [NSTimer scheduledTimerWithTimeInterval:0.05 target:self selector:@selector(tick) userInfo:nil repeats:YES];
     }
@@ -324,17 +330,6 @@
 
     [[FFCheat shared] start];
 
-    // Background keep-alive: iOS suspends backgrounded apps (timers die).
-    // Continuous location updates keep NAPOESP alive so the aimbot keeps
-    // writing while the user is inside Free Fire. (Info.plist:
-    // UIBackgroundModes=location + usage description.)
-    if (!_locMgr) {
-        _locMgr = [CLLocationManager new];
-        [_locMgr requestWhenInUseAuthorization];
-        [_locMgr startUpdatingLocation];
-        [self log:@"Location keep-alive ON (aim works in background)" level:@"OK"];
-    }
-
     _statusLabel.text = @"● SCANNING";
     _statusLabel.textColor = [UIColor greenColor];
     _startBtn.enabled = NO; _startBtn.alpha = 0.5;
@@ -348,7 +343,8 @@
 - (void)stopScan {
     [[FFCheat shared] stop];
     [[FFMemory shared] detach];
-    [_locMgr stopUpdatingLocation];
+    // Location keep-alive intentionally keeps running once granted —
+    // iOS won't re-prompt, and aim must work on the NEXT Start too.
     [_timer invalidate]; _timer = nil;
     
     _statusLabel.text = @"● STOPPED";

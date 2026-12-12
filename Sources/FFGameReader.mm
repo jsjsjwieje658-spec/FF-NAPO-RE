@@ -612,120 +612,153 @@ extern "C" void *memmem(const void *haystack, size_t haystackLen,
 
 static BOOL FFValidTriplet(float x, float y, float z) {
     if (!isfinite(x) || !isfinite(y) || !isfinite(z)) return NO;
-    if (fabsf(x) > 600.f || fabsf(z) > 600.f) return NO;   // FF map ~±500
-    if (y < -60.f || y > 260.f) return NO;                 // terrain/air range
-    if (fabsf(x) < 1.f && fabsf(z) < 1.f) return NO;       // exclude (0,0,0)-ish
+    if (fabsf(x) > 800.f || fabsf(z) > 800.f) return NO;   // FF map bounds
+    if (y < -60.f || y > 300.f) return NO;                 // terrain/air range
+    // Exclude (0,0,0)-ish and pure unit vectors like (0,0,1)/(0,0,16)
+    if (fabsf(x) < 2.f && fabsf(z) < 2.f) return NO;
+    if (fabsf(y) < 1.f && fabsf(x) < 8.f && fabsf(z) < 8.f) return NO;
     return YES;
 }
 
-// Native-transform position candidates (layout varies across Unity versions)
-static const int kPosCand[] = {0x20, 0x28, 0x30, 0x40, 0x50, 0x60,
-                               0x70, 0x80, 0x90, 0xA0, 0xB0, 0xC0, 0xD0};
-static const int kPosCandN = sizeof(kPosCand) / sizeof(kPosCand[0]);
+// Wide probe: EVERY 4 bytes from 0x10 to 0x1FC (the old 0x10-step list
+// skipped 0x38/0x48/0x58… — the real position may sit between).
+#define FF_PROBE_START 0x10
+#define FF_PROBE_END   0x1FC
+#define FF_PROBE_STEP  4
+#define FF_PROBE_N     (((FF_PROBE_END) - (FF_PROBE_START)) / (FF_PROBE_STEP) + 1)
+
+static void FFHexLine(FFMemory *mem, uint64_t addr, const char *tag, char *out, size_t outSz) {
+    uint64_t q[10] = {0};
+    [mem read:addr to:q size:80];
+    int n = snprintf(out, outSz, "%s:", tag);
+    for (int i = 0; i < 10 && n < (int)outSz - 24; i++)
+        n += snprintf(out + n, outSz - n, " %016llX", q[i]);
+}
 
 // ============================================================
-// CALIBRATE — probe native Transform position offsets using
-// local player + camera as cross-validation (both must be in
-// range AND within 150 m of each other → picks the true layout).
+// CALIBRATE — wide-probe native Transform offsets for BOTH the
+// local player transform and the camera transform (same il2cpp
+// class → same layout → require SAME offset valid on both, with
+// the two positions 2..150 m apart).
+// Camera source: Match+0xD8 mgr → controllers[] → [0]+0x40
+// CameraControllerBase.FFNHBHMNOAP (Transform*) — NOT Camera*,
+// whose native object holds near/far/fov config, not a position.
 // ============================================================
 - (void)calibrate {
     if (_camCalibrated) return;
     FFMemory *mem = [FFMemory shared];
 
-    // Persisted offset from a previous successful run → trust it (fast path)
     int persisted = (int)[[NSUserDefaults standardUserDefaults] integerForKey:@"napo.posOff"];
-    BOOL havePersisted = (persisted >= 0x20 && persisted <= 0x200);
+    BOOL havePersisted = (persisted >= 0x10 && persisted <= 0x400);
 
-    // --- native transform of local player ---
+    // --- native transform of local player (m_CachedTransform → m_CachedPtr) ---
     uint64_t lTr = 0, lNat = 0;
     if (_localPlayer) {
         [mem read:_localPlayer + OFF_ENTITY_TRANSFORM to:&lTr size:8];
         if (lTr > 0x100000000ULL) [mem read:lTr + OFF_MANAGED_CACHED_PTR to:&lNat size:8];
     }
-    // --- native Camera* via CameraControllerManager ---
+    // --- native CAMERA TRANSFORM (a Transform, same class as players) ---
     uint64_t camNat = 0;
     if (_camMgr) {
-        uint64_t camObj = 0;
-        [mem read:_camMgr + OFF_CAMMGR_CAMERA to:&camObj size:8];
-        if (camObj > 0x100000000ULL)
-            [mem read:camObj + OFF_MANAGED_CACHED_PTR to:&camNat size:8];
-        // Fallback: camera transform via controller[0]
-        if (!camNat) {
-            uint64_t arr = 0;
-            [mem read:_camMgr + OFF_CAMMGR_CONTROLLERS to:&arr size:8];
-            if (arr > 0x100000000ULL) {
+        uint64_t arr = 0;
+        [mem read:_camMgr + OFF_CAMMGR_CONTROLLERS to:&arr size:8];
+        if (arr > 0x100000000ULL && arr < 0x800000000ULL) {
+            // il2cpp pointer-array data at +0x18 or +0x20 — try both
+            const int dataOffs[2] = {0x18, 0x20};
+            for (int d = 0; d < 2 && !camNat; d++) {
                 uint64_t base0 = 0;
-                [mem read:arr + OFF_ARRAY_DATA to:&base0 size:8];
-                if (base0 > 0x100000000ULL) {
-                    uint64_t cTr = 0;
-                    [mem read:base0 + OFF_CCB_CAMERA_TRANSFORM to:&cTr size:8];
-                    if (cTr > 0x100000000ULL)
-                        [mem read:cTr + OFF_MANAGED_CACHED_PTR to:&camNat size:8];
+                [mem read:arr + dataOffs[d] to:&base0 size:8];
+                if (base0 < 0x100000000ULL || base0 > 0x800000000ULL) continue;
+                uint64_t cTr = 0;
+                [mem read:base0 + OFF_CCB_CAMERA_TRANSFORM to:&cTr size:8];
+                if (cTr < 0x100000000ULL || cTr > 0x800000000ULL) continue;
+                uint64_t nat = 0;
+                [mem read:cTr + OFF_MANAGED_CACHED_PTR to:&nat size:8];
+                if (nat > 0x100000000ULL && nat < 0x800000000ULL) {
+                    camNat = nat;
+                    [self log:[NSString stringWithFormat:
+                        @"cam transform: arr+0x%X base=0x%llX tr=0x%llX nat=0x%llX",
+                        dataOffs[d], base0, cTr, nat]];
                 }
             }
         }
+        if (!camNat) [self log:@"cam transform: controllers path failed"];
     }
 
-    // --- probe candidate offsets on both native transforms ---
-    float lVals[kPosCandN][3] = {{0}};
-    float cVals[kPosCandN][3] = {{0}};
-    BOOL lOk[kPosCandN] = {NO}, cOk[kPosCandN] = {NO};
-    char probe[512]; int plen = 0;
-    plen += snprintf(probe + plen, sizeof(probe) - plen, "probe L:");
-    if (lNat) {
-        for (int i = 0; i < kPosCandN; i++) {
-            float f[3];
-            if ([mem read:lNat + kPosCand[i] to:f size:12]) {
-                lVals[i][0] = f[0]; lVals[i][1] = f[1]; lVals[i][2] = f[2];
-                lOk[i] = FFValidTriplet(f[0], f[1], f[2]);
-            }
-            if (plen < 400)
-                plen += snprintf(probe + plen, sizeof(probe) - plen,
-                    " %X=(%.0f,%.0f,%.0f)%c", kPosCand[i],
-                    lVals[i][0], lVals[i][1], lVals[i][2], lOk[i] ? '*' : ' ');
+    if (!lNat) {
+        [self log:[NSString stringWithFormat:
+            @"CALIB: local native ptr missing (m_CachedTransform=0x%llX)", lTr]];
+        _camCalibrated = YES; _posOffset = 0;
+        return;
+    }
+
+    // --- wide probe: every 4 bytes ---
+    float lV[FF_PROBE_N][3]; BOOL lOk[FF_PROBE_N];
+    float cV[FF_PROBE_N][3]; BOOL cOk[FF_PROBE_N];
+    memset(lV, 0, sizeof(lV)); memset(cV, 0, sizeof(cV));
+    memset(lOk, 0, sizeof(lOk)); memset(cOk, 0, sizeof(cOk));
+
+    for (int i = 0; i < FF_PROBE_N; i++) {
+        int off = FF_PROBE_START + i * FF_PROBE_STEP;
+        float f[3];
+        if ([mem read:lNat + off to:f size:12]) {
+            lV[i][0] = f[0]; lV[i][1] = f[1]; lV[i][2] = f[2];
+            lOk[i] = FFValidTriplet(f[0], f[1], f[2]);
         }
-    } else {
-        plen += snprintf(probe + plen, sizeof(probe) - plen, " (no native ptr)");
-    }
-    [self log:[NSString stringWithUTF8String:probe]];
-
-    plen = 0;
-    char probe2[512];
-    plen += snprintf(probe2, sizeof(probe2), "probe C:");
-    if (camNat) {
-        for (int i = 0; i < kPosCandN; i++) {
-            float f[3];
-            if ([mem read:camNat + kPosCand[i] to:f size:12]) {
-                cVals[i][0] = f[0]; cVals[i][1] = f[1]; cVals[i][2] = f[2];
-                cOk[i] = FFValidTriplet(f[0], f[1], f[2]);
-            }
-            if (plen < 400)
-                plen += snprintf(probe2 + plen, sizeof(probe2) - plen,
-                    " %X=(%.0f,%.0f,%.0f)%c", kPosCand[i],
-                    cVals[i][0], cVals[i][1], cVals[i][2], cOk[i] ? '*' : ' ');
+        if (camNat && [mem read:camNat + off to:f size:12]) {
+            cV[i][0] = f[0]; cV[i][1] = f[1]; cV[i][2] = f[2];
+            cOk[i] = FFValidTriplet(f[0], f[1], f[2]);
         }
-    } else {
-        plen += snprintf(probe2 + plen, sizeof(probe2) - plen, " (no native ptr)");
     }
-    [self log:[NSString stringWithUTF8String:probe2]];
 
-    // --- cross-validate: pick (L,C) pair within 2..150 m, minimal distance ---
-    int bestOff = 0; float bestD = 1e9;
-    FFVector3 bestCam = {0, 0, 0};
-    for (int i = 0; i < kPosCandN; i++) {
+    // --- log ONLY valid candidates (compact); raw hex when nothing valid ---
+    char line[512]; int n;
+    n = snprintf(line, sizeof(line), "L ok:");
+    int nOk = 0;
+    for (int i = 0; i < FF_PROBE_N && n < 420; i++) {
         if (!lOk[i]) continue;
-        for (int j = 0; j < kPosCandN; j++) {
-            if (!cOk[j]) continue;
-            float dx = lVals[i][0] - cVals[j][0];
-            float dy = lVals[i][1] - cVals[j][1];
-            float dz = lVals[i][2] - cVals[j][2];
-            float d = sqrtf(dx * dx + dy * dy + dz * dz);
-            if (d < 2.f || d > 150.f) continue;
-            if (d < bestD) {
-                bestD = d;
-                bestOff = kPosCand[i];
-                bestCam.x = cVals[j][0]; bestCam.y = cVals[j][1]; bestCam.z = cVals[j][2];
-            }
+        nOk++;
+        n += snprintf(line + n, sizeof(line) - n, " %X=(%.0f,%.0f,%.0f)",
+                      FF_PROBE_START + i * FF_PROBE_STEP, lV[i][0], lV[i][1], lV[i][2]);
+    }
+    if (nOk == 0) {
+        char hex[320];
+        FFHexLine(mem, lNat, "L hex", hex, sizeof(hex));
+        snprintf(line, sizeof(line), "L ok: none | %s", hex);
+    }
+    [self log:[NSString stringWithUTF8String:line]];
+
+    if (camNat) {
+        n = snprintf(line, sizeof(line), "C ok:");
+        nOk = 0;
+        for (int i = 0; i < FF_PROBE_N && n < 420; i++) {
+            if (!cOk[i]) continue;
+            nOk++;
+            n += snprintf(line + n, sizeof(line) - n, " %X=(%.0f,%.0f,%.0f)",
+                          FF_PROBE_START + i * FF_PROBE_STEP, cV[i][0], cV[i][1], cV[i][2]);
+        }
+        if (nOk == 0) {
+            char hex[320];
+            FFHexLine(mem, camNat, "C hex", hex, sizeof(hex));
+            snprintf(line, sizeof(line), "C ok: none | %s", hex);
+        }
+        [self log:[NSString stringWithUTF8String:line]];
+    }
+
+    // --- SAME-OFFSET cross-validation (identical Transform layout) ---
+    int bestOff = 0; float bestD = 1e9f;
+    FFVector3 bestCam = {0, 0, 0};
+    for (int i = 0; i < FF_PROBE_N; i++) {
+        if (!lOk[i] || !cOk[i]) continue;
+        float dx = lV[i][0] - cV[i][0];
+        float dy = lV[i][1] - cV[i][1];
+        float dz = lV[i][2] - cV[i][2];
+        float d = sqrtf(dx * dx + dy * dy + dz * dz);
+        if (d < 2.f || d > 150.f) continue;
+        if (d < bestD) {
+            bestD = d;
+            bestOff = FF_PROBE_START + i * FF_PROBE_STEP;
+            bestCam.x = cV[i][0]; bestCam.y = cV[i][1]; bestCam.z = cV[i][2];
         }
     }
 
@@ -734,36 +767,37 @@ static const int kPosCandN = sizeof(kPosCand) / sizeof(kPosCand[0]);
         _camPos = bestCam;
         _camCalibrated = YES;
         [[NSUserDefaults standardUserDefaults] setInteger:bestOff forKey:@"napo.posOff"];
+        int li = (bestOff - FF_PROBE_START) / FF_PROBE_STEP;
         [self log:[NSString stringWithFormat:
-            @"CALIB OK: posOff=0x%X cam=(%.0f,%.0f,%.0f) d=%.1fm",
-            bestOff, _camPos.x, _camPos.y, _camPos.z, bestD]];
+            @"CALIB OK: posOff=0x%X local=(%.0f,%.0f,%.0f) cam=(%.0f,%.0f,%.0f) d=%.1fm",
+            bestOff, lV[li][0], lV[li][1], lV[li][2],
+            _camPos.x, _camPos.y, _camPos.z, bestD]];
         return;
     }
 
-    // --- fallback: local-only single valid candidate ---
-    for (int i = 0; i < kPosCandN; i++) {
+    // --- fallback: single valid local candidate (no camera cross-check) ---
+    for (int i = 0; i < FF_PROBE_N; i++) {
         if (!lOk[i]) continue;
-        _posOffset = kPosCand[i];
-        // camera ≈ behind/above local (rough) so projection still works
-        _camPos.x = lVals[i][0]; _camPos.y = lVals[i][1] + 4.f; _camPos.z = lVals[i][2] - 6.f;
+        _posOffset = FF_PROBE_START + i * FF_PROBE_STEP;
+        _camPos.x = lV[i][0]; _camPos.y = lV[i][1] + 4.f; _camPos.z = lV[i][2] - 6.f;
         _camCalibrated = YES;
         [self log:[NSString stringWithFormat:
-            @"CALIB fallback: posOff=0x%X (no cam pair) cam=approx", _posOffset]];
+            @"CALIB fallback: posOff=0x%X local=(%.0f,%.0f,%.0f) (no cam pair)",
+            _posOffset, lV[i][0], lV[i][1], lV[i][2]]];
         return;
     }
 
-    // Nothing valid: keep persisted (or 0 → projection disabled this match)
     if (havePersisted) {
         _posOffset = persisted;
-        _camCalibrated = YES;   // don't re-probe every tick; positions may be off
+        _camCalibrated = YES;
         [self log:[NSString stringWithFormat:@"CALIB: using persisted posOff=0x%X (unverified)", persisted]];
     } else {
-        [self log:@"CALIB FAILED: no plausible position offsets (will retry)"];
-        // retry next tick but throttle: mark calibrated to avoid log spam, reset on match change
+        [self log:@"CALIB FAILED — see L hex/C hex above (retry next match)"];
         _camCalibrated = YES;
         _posOffset = 0;
     }
 }
+
 
 // ============================================================
 // PROJECT — camera-relative perspective (LH view via lookAt,
@@ -980,9 +1014,17 @@ static const int kPosCandN = sizeof(kPosCand) / sizeof(kPosCand[0]);
         [final addObject:p];
     }
 
-    NSLog(@"[GameReader] %lu entities → %lu players (alive+named) off=0x%X calib=%d",
-          (unsigned long)players.count, (unsigned long)final.count,
-          _posOffset, _camCalibrated);
+    // Surface cleanup stats to the UI log (throttled — every ~3 s)
+    static CFAbsoluteTime sLastStats = 0;
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    if (now - sLastStats > 3.0) {
+        sLastStats = now;
+        [self log:[NSString stringWithFormat:
+            @"→ %lu players alive+named / %lu entities | posOff=0x%X calib=%d dist≤%.0fm",
+            (unsigned long)final.count, (unsigned long)players.count,
+            _posOffset, _camCalibrated,
+            [FFConfig shared].espMaxDistance]];
+    }
     return final;
 }
 
