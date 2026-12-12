@@ -850,6 +850,26 @@ static void FFFloatLine(FFMemory *mem, uint64_t addr, const char *tag, char *out
         }
     }
 
+    // --- CAMERA WORLD POSITION FIRST — every candidate offset is
+    // validated against this. Pointer fields read as float (~1900-2500,
+    // run74 x=0x28) sit far from the camera; real positions don't.
+    _camPos.x = 0; _camPos.y = 0; _camPos.z = 0;
+    if (camNat) {
+        for (int off = 0x10; off <= 0x1F4 && _camPos.y == 0.f; off += 4) {
+            float c[3];
+            if (![mem read:camNat + off to:c size:12]) continue;
+            if (FFValidTriplet(c[0], c[1], c[2]) &&
+                c[1] >= 1.f && c[1] <= 150.f) {
+                _camPos.x = c[0]; _camPos.y = c[1]; _camPos.z = c[2];
+            }
+        }
+    }
+    if (_camPos.y == 0.f) {
+        [self log:[NSString stringWithFormat:
+            @"CALIB: waiting camera native/triplet (try %d)", _calibAttempts]];
+        return;
+    }
+
     // --- ensure local's native is among the probe set (dedup) ---
     uint64_t lTr = 0, lNat = 0;
     if (_localPlayer) {
@@ -885,13 +905,60 @@ static void FFFloatLine(FFMemory *mem, uint64_t addr, const char *tag, char *out
         }
     }
 
-    // --- score every offset: SCALAR world-scale distinctness ---
-    // Position is SCATTERED on this native (x@0x28, z@0xF8, y@0x108 in
-    // observed dumps) — contiguous triplets never validate. Score each
-    // offset by how many natives hold a distinct world-scale scalar.
+    // --- A) CONTIGUOUS triplet scan — (o, o+4, o+8) as (x,y,z) on the
+    // SAME native, validated against the CAMERA position. Pointer fields
+    // read as float (~1900-2500 → run74 wrongly locked x=0x28) fail
+    // FFValidTriplet axis bounds AND camera distance; config vectors
+    // (1,1,1) fail spread. Real positions (run73 D0/D4/D8 =
+    // -5.4/12.3/79.5) sit near the camera. Require >=2 natives with
+    // distinct positions so repeated config vectors can't win.
+    const float kCamMaxD2 = 1000.f * 1000.f;
+    int cBestOff = 0, cBestScore = 0, cBestN = 0;
+    char ctop[160]; int ctn = snprintf(ctop, sizeof(ctop), "ctop:");
+    for (int off = FF_PROBE_START; off <= 0x1F4; off += FF_PROBE_STEP) {
+        int validN = 0, distinctN = 0;
+        float sX[6], sZ[6]; int nSeen = 0;
+        for (int n = 0; n < _probeNatN; n++) {
+            float c3[3];
+            if (![mem read:_probeNats[n] + off to:c3 size:12]) continue;
+            if (!FFValidTriplet(c3[0], c3[1], c3[2])) continue;
+            float dx = c3[0] - _camPos.x, dy = c3[1] - _camPos.y,
+                  dz = c3[2] - _camPos.z;
+            if (dx * dx + dy * dy + dz * dz > kCamMaxD2) continue;
+            validN++;
+            BOOL dup = NO;
+            for (int s = 0; s < nSeen; s++)
+                if (fabsf(sX[s] - c3[0]) < 2.f && fabsf(sZ[s] - c3[2]) < 2.f) {
+                    dup = YES; break;
+                }
+            if (!dup && nSeen < 6) {
+                sX[nSeen] = c3[0]; sZ[nSeen] = c3[2]; nSeen++; distinctN++;
+            }
+        }
+        if (validN < 2 || distinctN < 2) continue;
+        int score = validN * 10 + distinctN * 10;
+        if (score > cBestScore) {
+            cBestScore = score; cBestOff = off; cBestN = validN;
+        }
+        if (ctn < 130)
+            ctn += snprintf(ctop + ctn, sizeof(ctop) - ctn, " %X=%d", off, score);
+    }
+    if (verbose) [self log:[NSString stringWithUTF8String:ctop]];
+
+    if (cBestOff > 0) {
+        _posOffset = cBestOff;
+        _posOffY = cBestOff + 4;
+        _posOffZ = cBestOff + 8;
+        _camCalibrated = YES;
+        [self log:[NSString stringWithFormat:
+            @"CALIB OK: x=0x%X y=0x%X z=0x%X score=%d validN=%d cam=(%.1f,%.1f,%.1f)",
+            _posOffset, _posOffY, _posOffZ, cBestScore, cBestN,
+            _camPos.x, _camPos.y, _camPos.z]];
+        return;
+    }
+
+    // --- B) scalar scoring — ranks scattered candidates (top: line) ---
     int bestOff = 0, bestScore = 0;
-    BOOL bestDistinct = NO;
-    FFVector3 bestCam = {0, 0, 0};
     int zOff = 0, zScore = 0;
     char top[256]; int tn = snprintf(top, sizeof(top), "top:");
     for (int off = FF_PROBE_START; off <= FF_PROBE_END; off += FF_PROBE_STEP) {
@@ -910,10 +977,9 @@ static void FFFloatLine(FFMemory *mem, uint64_t addr, const char *tag, char *out
         if (worldN < 2 || distinctN < 2) continue;
         int score = worldN * 10 + distinctN * 10;
         if (score > bestScore) {
-            zOff = bestOff; zScore = bestScore;      // demote old best → 2nd
+            zOff = bestOff; zScore = bestScore;
             bestScore = score;
             bestOff = off;
-            bestDistinct = YES;
         } else if (score > zScore) {
             zScore = score;
             zOff = off;
@@ -923,79 +989,51 @@ static void FFFloatLine(FFMemory *mem, uint64_t addr, const char *tag, char *out
     }
     if (verbose) [self log:[NSString stringWithUTF8String:top]];
 
-    if (bestOff > 0 && bestDistinct) {
-        _posOffset = bestOff;
-        // CONTIGUOUS layout first: (x, x+4, x+8) when any probe holds
-        // plausible y/z there (run73: D0/D4/D8 = 66.4/11.5/55.2).
-        int yC = 0, zC = 0;
-        for (int n = 0; n < _probeNatN; n++) {
-            float fy = 0, fz = 0;
-            if (!yC && [mem read:_probeNats[n] + bestOff + 4 to:&fy size:4] &&
-                isfinite(fy) && fabsf(fy) >= 0.01f && fabsf(fy) <= 500.f)
-                yC = bestOff + 4;
-            if (!zC && [mem read:_probeNats[n] + bestOff + 8 to:&fz size:4] &&
-                isfinite(fz) && fabsf(fz) >= 10.f && fabsf(fz) <= 20000.f)
-                zC = bestOff + 8;
-        }
-        if (yC && zC) {
-            _posOffY = yC;
-            _posOffZ = zC;
-        } else {
-            // SCATTERED fallback: separate z (2nd scalar) + y slot 0x108
-            _posOffZ = (zOff > 0) ? zOff : bestOff;
-            _posOffY = 0;
-            int yCands[2] = {0x108, 0x10C};
-            for (int i = 0; i < 2 && !_posOffY; i++) {
-                for (int n = 0; n < _probeNatN; n++) {
-                    float f = 0;
-                    if ([mem read:_probeNats[n] + yCands[i] to:&f size:4] &&
-                        isfinite(f) && fabsf(f) >= 0.01f && fabsf(f) <= 500.f) {
-                        _posOffY = yCands[i];
-                        break;
+    // --- B2) SCATTERED fallback: x@bestOff y@{0x108,0x10C} z@zOff,
+    // camera-validated on >=2 natives (same bar as contiguous) ---
+    if (bestOff > 0 && zOff > 0 && zOff != bestOff) {
+        const int yCands[2] = {0x108, 0x10C};
+        for (int yi = 0; yi < 2; yi++) {
+            int validN = 0, distinctN = 0;
+            float sX[6], sZ[6]; int nSeen = 0;
+            for (int n = 0; n < _probeNatN; n++) {
+                float c3[3] = {0, 0, 0};
+                if (![mem read:_probeNats[n] + bestOff to:&c3[0] size:4]) continue;
+                if (![mem read:_probeNats[n] + (uint64_t)yCands[yi] to:&c3[1] size:4]) continue;
+                if (![mem read:_probeNats[n] + zOff to:&c3[2] size:4]) continue;
+                if (!FFValidTriplet(c3[0], c3[1], c3[2])) continue;
+                float dx = c3[0] - _camPos.x, dy = c3[1] - _camPos.y,
+                      dz = c3[2] - _camPos.z;
+                if (dx * dx + dy * dy + dz * dz > kCamMaxD2) continue;
+                validN++;
+                BOOL dup = NO;
+                for (int s = 0; s < nSeen; s++)
+                    if (fabsf(sX[s] - c3[0]) < 2.f && fabsf(sZ[s] - c3[2]) < 2.f) {
+                        dup = YES; break;
                     }
+                if (!dup && nSeen < 6) {
+                    sX[nSeen] = c3[0]; sZ[nSeen] = c3[2]; nSeen++; distinctN++;
                 }
             }
+            if (validN < 2 || distinctN < 2) continue;
+            _posOffset = bestOff;
+            _posOffY = yCands[yi];
+            _posOffZ = zOff;
+            _camCalibrated = YES;
+            [self log:[NSString stringWithFormat:
+                @"CALIB OK (scatter): x=0x%X y=0x%X z=0x%X validN=%d cam=(%.1f,%.1f,%.1f)",
+                _posOffset, _posOffY, _posOffZ, validN,
+                _camPos.x, _camPos.y, _camPos.z]];
+            return;
         }
-        // Camera world position: first valid triplet on camera native with
-        // y above ground (1..150). Observed C: 0x58=(-49.5,18.9,-11.9).
-        _camPos.x = 0; _camPos.y = 0; _camPos.z = 0;
-        if (camNat) {
-            for (int off = 0x10; off <= 0x1F4 && _camPos.y == 0.f; off += 4) {
-                float c[3];
-                if (![mem read:camNat + off to:c size:12]) continue;
-                if (FFValidTriplet(c[0], c[1], c[2]) &&
-                    c[1] >= 1.f && c[1] <= 150.f) {
-                    _camPos.x = c[0]; _camPos.y = c[1]; _camPos.z = c[2];
-                }
-            }
-        }
-        if (_camPos.y == 0.f && lNat) {
-            // fallback: behind local player
-            float fx = 0, fz = 0;
-            [mem read:lNat + _posOffset to:&fx size:4];
-            [mem read:lNat + _posOffZ to:&fz size:4];
-            _camPos.x = fx; _camPos.y = 4.f; _camPos.z = fz - 6.f;
-        }
-        _camCalibrated = YES;
-        [self log:[NSString stringWithFormat:
-            @"CALIB OK: x=0x%X z=0x%X y=0x%X score=%d distinct=%d cam=(%.1f,%.1f,%.1f)",
-            _posOffset, _posOffZ, _posOffY, bestScore, bestDistinct,
-            _camPos.x, _camPos.y, _camPos.z]];
-        return;
     }
 
-    if (_calibAttempts < 3) {
-        [self log:[NSString stringWithFormat:
-            @"CALIB FAILED (try %d/3, best=0x%X score=%d) — retrying in 5 s",
-            _calibAttempts, bestOff, bestScore]];
-        return;   // retry: entities may not be in-world yet
-    }
+    // Nothing plausible yet (lobby / entities not in world) — RETRY every
+    // 5 s. Never permanently give up: entering a match re-triggers this
+    // and locks the real class-layout offsets.
     [self log:[NSString stringWithFormat:
-        @"CALIB FAILED (3 tries) best=0x%X score=%d — see flt/top lines", bestOff, bestScore]];
-    _camCalibrated = YES;
-    _posOffset = 0;
-    _posOffZ = 0;
-    _posOffY = 0;
+        @"CALIB wait (try %d): no camera-plausible triplet (scalar best=0x%X score=%d)",
+        _calibAttempts, bestOff, bestScore]];
 }
 
 
