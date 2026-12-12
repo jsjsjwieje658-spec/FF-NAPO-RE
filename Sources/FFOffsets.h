@@ -43,16 +43,16 @@
 #define OFF_HP_MAX                      0xE8    // PlayerAttributes.maxHp (uint)
 #define OFF_REP_HP                      0x00    // legacy in-process path only
 
-// --- HP REAL source (disassembled UnityFramework Player.get_CurHP @0x56ac0c0):
-//     pool = ReplicationEntity.m_PRIDataPool @+0x70 → ReplicationDataPool.m_Datas
-//     @+0x10 (array, data @+0x20) → var[13] cur / var[14] max (dispatch imm 0xd).
-//     ReplicationData: GroupID@0x10 (4=INT32 5=UINT32 7=FLOAT32), Value@0x18. ---
+// --- HP REAL source (disassembled: set_CurHP @file0x565e718 writes slot
+//     w2=0x17=23 with mask 0xffff → var23 is UINT16 hp; dump confirms
+//     23:g3=UINT16. get_CurHP/get_MaxHP share pool-slot accessor with
+//     field w1=0(cur)/1(max) → max=var24. Set on FFOffsets: ---
 #define OFF_PRI_POOL                    0x70
 #define OFF_PRI_ITEMS                   0x10
 #define OFF_REPL_DATA_GROUP             0x10
 #define OFF_REPL_DATA_VALUE             0x18
-#define PRI_VAR_HP                      13
-#define PRI_VAR_MAXHP                   14
+#define PRI_VAR_HP                      23
+#define PRI_VAR_MAXHP                   24
 
 // --- IsDead ---
 #define OFF_IS_DEAD                     0x00    // TODO: verify

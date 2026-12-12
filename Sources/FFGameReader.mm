@@ -1266,11 +1266,32 @@ static void FFFloatLine(FFMemory *mem, uint64_t addr, const char *tag, char *out
     if (now - sLastStats > 3.0) {
         sLastStats = now;
         samples = 0;   // new stats window: allow 2 fresh samples
+        // hp-source watch: local pool vars (which one tracks damage?)
+        NSString *hpWatch = @"";
+        if (_localPlayer) {
+            uint64_t wp = 0, wi = 0;
+            [mem read:_localPlayer + OFF_PRI_POOL to:&wp size:8];
+            if (wp > 0x100000000ULL && wp < 0x800000000ULL)
+                [mem read:wp + OFF_PRI_ITEMS to:&wi size:8];
+            if (wi > 0x100000000ULL && wi < 0x800000000ULL) {
+                int32_t wv[4] = {0, 0, 0, 0};
+                const uint32_t widx[4] = {PRI_VAR_HP, PRI_VAR_MAXHP, 112, 113};
+                for (int i = 0; i < 4; i++) {
+                    uint64_t e = 0, val = 0;
+                    [mem read:wi + 0x20 + (uint64_t)widx[i] * 8 to:&e size:8];
+                    if (e > 0x100000000ULL && e < 0x800000000ULL)
+                        [mem read:e + OFF_REPL_DATA_VALUE to:&val size:8];
+                    wv[i] = (int32_t)(val & 0xFFFF);
+                }
+                hpWatch = [NSString stringWithFormat:@" | v23=%d v24=%d v112=%d v113=%d",
+                           wv[0], wv[1], wv[2], wv[3]];
+            }
+        }
         [self log:[NSString stringWithFormat:
-            @"→ %lu alive+named / %lu entities (dead=%d name=%d pos=%d dist=%d) | off=0x%X calib=%d",
+            @"→ %lu alive+named / %lu entities (dead=%d name=%d pos=%d dist=%d) | off=0x%X calib=%d%@",
             (unsigned long)final.count, (unsigned long)players.count,
             skipDead, skipName, skipPos, skipDist,
-            _posOffset, _camCalibrated]];
+            _posOffset, _camCalibrated, hpWatch]];
     }
     return final;
 }

@@ -4,6 +4,27 @@
 #import "FFMemory.h"
 #import "FFOffsets.h"
 #include <math.h>
+#include <string.h>
+
+// Decode a ReplicationData element by EReplicationInfoGroup (dump.cs 497248):
+// 0=INT8 1=UINT8 2=INT16 3=UINT16 4=INT32 5=UINT32 6=BOOL 7=FLOAT32 8=UINT64 9=INT64
+static int32_t FFRepI(FFMemory *mem, uint64_t elem) {
+    if (!elem || elem < 0x100000000ULL || elem >= 0x800000000ULL) return 0;
+    int32_t g = 0; uint64_t v = 0;
+    [mem read:elem + OFF_REPL_DATA_GROUP to:&g size:4];
+    [mem read:elem + OFF_REPL_DATA_VALUE to:&v size:8];
+    switch (g) {
+        case 0: return (int32_t)(int8_t)(v & 0xFF);
+        case 1: return (int32_t)(uint8_t)(v & 0xFF);
+        case 2: return (int32_t)(int16_t)(v & 0xFFFF);
+        case 3: return (int32_t)(uint16_t)(v & 0xFFFF);
+        case 4: return (int32_t)(v & 0xFFFFFFFF);
+        case 5: return (int32_t)(v & 0xFFFFFFFF);
+        case 6: return (v & 1) ? 1 : 0;
+        case 7: { float f = 0; memcpy(&f, &v, 4); return (int32_t)(f + 0.5f); }
+        default: return (int32_t)(v & 0xFFFFFFFF);
+    }
+}
 
 @implementation FFPlayer
 - (void)updateFromAddress:(uint64_t)addr {
@@ -23,9 +44,9 @@
     [mem read:addr + OFF_PLAYER_TEAM to:&team size:4];
     self.team = team;
 
-    // HP — PRIMARY: PRI pool vars (Player.get_CurHP disassembly proof):
-    //   entity+0x70 m_PRIDataPool → m_Datas[13]=cur, [14]=max.
-    // FALLBACK: PlayerAttributes 0xE4/0xE8 (older path; reads 0 in lobby).
+    // HP — PRIMARY: PRI pool (set_CurHP @file0x565e718: w2=0x17=23, mask
+    // 0xffff → var23 UINT16 hp; dump 23:g3=UINT16 confirms; max=var24).
+    // FALLBACK: PlayerAttributes 0xE4/0xE8 (reads 0 in lobby).
     int32_t hp = 0, maxHp = 0;
     BOOL hpFromPool = NO;
     uint64_t pool = 0, items = 0;
@@ -39,22 +60,14 @@
             uint64_t eCur = 0, eMax = 0;
             [mem read:items + 0x20 + (uint64_t)PRI_VAR_HP * 8 to:&eCur size:8];
             [mem read:items + 0x20 + (uint64_t)PRI_VAR_MAXHP * 8 to:&eMax size:8];
-            if (eCur > 0x100000000ULL && eCur < 0x800000000ULL) {
-                int32_t g = 0; uint64_t v = 0;
-                [mem read:eCur + OFF_REPL_DATA_GROUP to:&g size:4];
-                [mem read:eCur + OFF_REPL_DATA_VALUE to:&v size:8];
-                if (g == 4 || g == 5) hp = (int32_t)(v & 0xFFFFFFFF);
-                else if (g == 7) { float f = 0; memcpy(&f, &v, 4); hp = (int32_t)(f + 0.5f); }
-            }
-            if (eMax > 0x100000000ULL && eMax < 0x800000000ULL) {
-                int32_t g = 0; uint64_t v = 0;
-                [mem read:eMax + OFF_REPL_DATA_GROUP to:&g size:4];
-                [mem read:eMax + OFF_REPL_DATA_VALUE to:&v size:8];
-                if (g == 4 || g == 5) maxHp = (int32_t)(v & 0xFFFFFFFF);
-                else if (g == 7) { float f = 0; memcpy(&f, &v, 4); maxHp = (int32_t)(f + 0.5f); }
-            }
-            hpFromPool = (hp >= 0 && hp <= 20000 && maxHp >= 1 && maxHp <= 20000 &&
+            hp = FFRepI(mem, eCur);
+            maxHp = FFRepI(mem, eMax);
+            hpFromPool = (hp >= 1 && hp <= 20000 && maxHp >= 1 && maxHp <= 20000 &&
                           hp <= maxHp + 500);
+            if (!hpFromPool && hp >= 1 && hp <= 20000) {
+                maxHp = hp;   // max not replicated yet → assume full
+                hpFromPool = YES;
+            }
         }
     }
     if (!hpFromPool) {
