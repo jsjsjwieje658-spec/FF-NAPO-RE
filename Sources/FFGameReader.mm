@@ -1200,6 +1200,28 @@ static void FFFloatLine(FFMemory *mem, uint64_t addr, const char *tag, char *out
                         raw[0], raw[1], raw[2], raw[3],
                         raw[4], raw[5], raw[6], raw[7]]];
                 }
+                // THIS entity's PRI pool vars — in-match one of them = hp
+                {
+                    FFMemory *mm = [FFMemory shared];
+                    uint64_t pool = 0, items = 0;
+                    [mm read:p.address + OFF_PRI_POOL to:&pool size:8];
+                    if (pool > 0x100000000ULL && pool < 0x800000000ULL)
+                        [mm read:pool + OFF_PRI_ITEMS to:&items size:8];
+                    if (items > 0x100000000ULL && items < 0x800000000ULL) {
+                        int32_t pv[6] = {0};
+                        const uint32_t pvi[6] = {PRI_VAR_HP, PRI_VAR_MAXHP, 112, 113, 136, 137};
+                        for (int i = 0; i < 6; i++) {
+                            uint64_t e = 0, val = 0;
+                            [mm read:items + 0x20 + (uint64_t)pvi[i] * 8 to:&e size:8];
+                            if (e > 0x100000000ULL && e < 0x800000000ULL)
+                                [mm read:e + OFF_REPL_DATA_VALUE to:&val size:8];
+                            pv[i] = (int32_t)(val & 0xFFFF);
+                        }
+                        [self log:[NSString stringWithFormat:
+                            @"epool: v23=%d v24=%d v112=%d v113=%d v136=%d v137=%d",
+                            pv[0], pv[1], pv[2], pv[3], pv[4], pv[5]]];
+                    }
+                }
             }
             continue;
         }
@@ -1274,17 +1296,18 @@ static void FFFloatLine(FFMemory *mem, uint64_t addr, const char *tag, char *out
             if (wp > 0x100000000ULL && wp < 0x800000000ULL)
                 [mem read:wp + OFF_PRI_ITEMS to:&wi size:8];
             if (wi > 0x100000000ULL && wi < 0x800000000ULL) {
-                int32_t wv[4] = {0, 0, 0, 0};
-                const uint32_t widx[4] = {PRI_VAR_HP, PRI_VAR_MAXHP, 112, 113};
-                for (int i = 0; i < 4; i++) {
+                int32_t wv[6] = {0, 0, 0, 0, 0, 0};
+                const uint32_t widx[6] = {PRI_VAR_HP, PRI_VAR_MAXHP, 112, 113, 136, 137};
+                for (int i = 0; i < 6; i++) {
                     uint64_t e = 0, val = 0;
                     [mem read:wi + 0x20 + (uint64_t)widx[i] * 8 to:&e size:8];
                     if (e > 0x100000000ULL && e < 0x800000000ULL)
                         [mem read:e + OFF_REPL_DATA_VALUE to:&val size:8];
                     wv[i] = (int32_t)(val & 0xFFFF);
                 }
-                hpWatch = [NSString stringWithFormat:@" | v23=%d v24=%d v112=%d v113=%d",
-                           wv[0], wv[1], wv[2], wv[3]];
+                hpWatch = [NSString stringWithFormat:
+                    @" | v23=%d v24=%d v112=%d v113=%d v136=%d v137=%d",
+                    wv[0], wv[1], wv[2], wv[3], wv[4], wv[5]];
             }
         }
         [self log:[NSString stringWithFormat:
