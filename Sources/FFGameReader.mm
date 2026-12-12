@@ -653,7 +653,7 @@ extern "C" void *memmem(const void *haystack, size_t haystackLen,
             [self log:[NSString stringWithFormat:
                 @"PRI: pool=0x%llX items=0x%llX maxVar=%d arrLen=%d",
                 pool, items, maxVar, alen]];
-            if (items > 0x100000000ULL && items < 0x800000000ULL && alen > 0 && alen <= 64) {
+            if (items > 0x100000000ULL && items < 0x800000000ULL && alen > 0 && alen <= 300) {
                 NSMutableString *line = [NSMutableString stringWithString:@"PRIvars:"];
                 for (int i = 0; i < alen; i++) {
                     uint64_t elem = 0;
@@ -688,7 +688,7 @@ extern "C" void *memmem(const void *haystack, size_t haystackLen,
         {
             NSMutableString *sc = [NSMutableString stringWithString:@"LobjScan:"];
             int32_t v[64] = {0};
-            for (int base = 0x10; base < 0x1000; base += 256) {
+            for (int base = 0x10; base < 0x1C00; base += 256) {
                 [mem read:_localPlayer + base to:v size:256];
                 for (int i = 0; i < 63; i++) {
                     int a = v[i], b = v[i + 1];
@@ -786,8 +786,8 @@ static void FFFloatLine(FFMemory *mem, uint64_t addr, const char *tag, char *out
     BOOL verbose = (_calibAttempts <= 2);
     FFMemory *mem = [FFMemory shared];
 
-    int persisted = (int)[[NSUserDefaults standardUserDefaults] integerForKey:@"napo.posOff"];
-    BOOL havePersisted = (persisted >= 0x10 && persisted <= 0x400);
+    // Stale persisted offsets from lobby scoring are garbage — clear once.
+    [[NSUserDefaults standardUserDefaults] removeObjectForKey:@"napo.posOff"];
 
     // --- camera transform native (CameraControllerBase.FFNHBHMNOAP) ---
     uint64_t camNat = 0;
@@ -902,19 +902,12 @@ static void FFFloatLine(FFMemory *mem, uint64_t addr, const char *tag, char *out
             _camPos.x = t[0]; _camPos.y = t[1] + 4.f; _camPos.z = t[2] - 6.f;
         }
         _camCalibrated = YES;
-        [[NSUserDefaults standardUserDefaults] setInteger:bestOff forKey:@"napo.posOff"];
         [self log:[NSString stringWithFormat:
             @"CALIB OK: posOff=0x%X score=%d distinct=%d cam=(%.1f,%.1f,%.1f)",
             bestOff, bestScore, bestDistinct, _camPos.x, _camPos.y, _camPos.z]];
         return;
     }
 
-    if (havePersisted) {
-        _posOffset = persisted;
-        _camCalibrated = YES;
-        [self log:[NSString stringWithFormat:@"CALIB: using persisted posOff=0x%X (unverified)", persisted]];
-        return;
-    }
     if (_calibAttempts < 3) {
         [self log:[NSString stringWithFormat:
             @"CALIB FAILED (try %d/3, best=0x%X score=%d) — retrying in 5 s",

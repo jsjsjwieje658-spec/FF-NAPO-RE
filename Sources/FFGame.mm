@@ -23,30 +23,59 @@
     [mem read:addr + OFF_PLAYER_TEAM to:&team size:4];
     self.team = team;
 
-    // HP: Player+0x768 PlayerAttributes* → hp int@0xE4, maxHp uint@0xE8
-    // (dump.cs PlayerAttributes TypeDefIndex line 473872 — dump-verified).
-    // NOTE: 0x4C0 is a bool (JIAEBIHIKMI), NOT a RepData pointer.
-    uint64_t attr = 0;
-    [mem readPtr:addr + OFF_PLAYER_ATTR to:&attr];
-    if (attr > 0x100000000ULL && attr < 0x800000000ULL) {
-        int32_t hp = 0;
-        uint32_t maxHp = 0;
-        [mem read:attr + OFF_HP_CURRENT to:&hp size:4];
-        [mem read:attr + OFF_HP_MAX to:&maxHp size:4];
-        // Sanity gate: real FF HP lives in [1..20000] and hp ≈ maxHp.
-        // Garbage attr pointers land on random ints → rejected here.
-        if (hp < 0 || hp > 20000 || maxHp < 1 || maxHp > 20000 ||
-            hp > maxHp + 500) {
-            hp = 0; maxHp = 0;
+    // HP — PRIMARY: PRI pool vars (Player.get_CurHP disassembly proof):
+    //   entity+0x70 m_PRIDataPool → m_Datas[13]=cur, [14]=max.
+    // FALLBACK: PlayerAttributes 0xE4/0xE8 (older path; reads 0 in lobby).
+    int32_t hp = 0, maxHp = 0;
+    BOOL hpFromPool = NO;
+    uint64_t pool = 0, items = 0;
+    [mem read:addr + OFF_PRI_POOL to:&pool size:8];
+    if (pool > 0x100000000ULL && pool < 0x800000000ULL)
+        [mem read:pool + OFF_PRI_ITEMS to:&items size:8];
+    if (items > 0x100000000ULL && items < 0x800000000ULL) {
+        int32_t alen = 0;
+        [mem read:items + 0x18 to:&alen size:4];
+        if (alen >= (PRI_VAR_MAXHP + 1) && alen <= 300) {
+            uint64_t eCur = 0, eMax = 0;
+            [mem read:items + 0x20 + (uint64_t)PRI_VAR_HP * 8 to:&eCur size:8];
+            [mem read:items + 0x20 + (uint64_t)PRI_VAR_MAXHP * 8 to:&eMax size:8];
+            if (eCur > 0x100000000ULL && eCur < 0x800000000ULL) {
+                int32_t g = 0; uint64_t v = 0;
+                [mem read:eCur + OFF_REPL_DATA_GROUP to:&g size:4];
+                [mem read:eCur + OFF_REPL_DATA_VALUE to:&v size:8];
+                if (g == 4 || g == 5) hp = (int32_t)(v & 0xFFFFFFFF);
+                else if (g == 7) { float f = 0; memcpy(&f, &v, 4); hp = (int32_t)(f + 0.5f); }
+            }
+            if (eMax > 0x100000000ULL && eMax < 0x800000000ULL) {
+                int32_t g = 0; uint64_t v = 0;
+                [mem read:eMax + OFF_REPL_DATA_GROUP to:&g size:4];
+                [mem read:eMax + OFF_REPL_DATA_VALUE to:&v size:8];
+                if (g == 4 || g == 5) maxHp = (int32_t)(v & 0xFFFFFFFF);
+                else if (g == 7) { float f = 0; memcpy(&f, &v, 4); maxHp = (int32_t)(f + 0.5f); }
+            }
+            hpFromPool = (hp >= 0 && hp <= 20000 && maxHp >= 1 && maxHp <= 20000 &&
+                          hp <= maxHp + 500);
         }
-        self.hp = hp;
-        self.maxHp = (int)maxHp;
-        self.alive = (hp > 0);
-    } else {
-        self.hp = 0;
-        self.maxHp = 0;
-        self.alive = NO;   // no attributes → not spawned (loot/vehicle/wrong class)
     }
+    if (!hpFromPool) {
+        // Fallback: PlayerAttributes* @+0x768 → hp int@0xE4, maxHp uint@0xE8
+        uint64_t attr = 0;
+        [mem readPtr:addr + OFF_PLAYER_ATTR to:&attr];
+        hp = 0; maxHp = 0;
+        if (attr > 0x100000000ULL && attr < 0x800000000ULL) {
+            [mem read:attr + OFF_HP_CURRENT to:&hp size:4];
+            uint32_t m = 0;
+            [mem read:attr + OFF_HP_MAX to:&m size:4];
+            maxHp = (int32_t)m;
+            if (hp < 0 || hp > 20000 || maxHp < 1 || maxHp > 20000 ||
+                hp > maxHp + 500) {
+                hp = 0; maxHp = 0;
+            }
+        }
+    }
+    self.hp = hp;
+    self.maxHp = maxHp;
+    self.alive = (hp > 0);
 
     // Recycled entity (Entity.m_Recycle @0x28) → treat as dead/gone
     uint8_t recycle = 0;
