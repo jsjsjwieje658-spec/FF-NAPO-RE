@@ -1092,6 +1092,22 @@ static void FFFloatLine(FFMemory *mem, uint64_t addr, const char *tag, char *out
                 uint64_t pl = 0;
                 [mem read:entries + (uint64_t)i * es + (es - 8) to:&pl size:8];
                 FFPUSH(cEnt, nEnt, 64, pl);
+                // Calibrate probe: ANY dict entity (loot/vehicles too) has
+                // m_CachedTransform — more natives → posOff works even when
+                // few players are nearby (interest-managed dict).
+                if (_probeNatN < 6 && pl >= 0x100000000ULL && pl <= 0x800000000ULL) {
+                    uint64_t tr = 0, nat = 0;
+                    [mem read:pl + OFF_ENTITY_TRANSFORM to:&tr size:8];
+                    if (tr >= 0x100000000ULL && tr <= 0x800000000ULL) {
+                        [mem read:tr + OFF_MANAGED_CACHED_PTR to:&nat size:8];
+                        if (nat >= 0x100000000ULL && nat <= 0x800000000ULL) {
+                            BOOL dup = NO;
+                            for (int d = 0; d < _probeNatN; d++)
+                                if (_probeNats[d] == nat) { dup = YES; break; }
+                            if (!dup) _probeNats[_probeNatN++] = nat;
+                        }
+                    }
+                }
             }
     }
 
@@ -1117,6 +1133,7 @@ static void FFFloatLine(FFMemory *mem, uint64_t addr, const char *tag, char *out
     //      recycle, attr; cross-source dupes die on players-array scan ----
     int klassFail = 0, trFail = 0, recycled = 0, noAttr = 0, added = 0;
     BOOL localSeen = NO;
+    uint64_t kfail[4]; int nkf = 0;   // distinct rejected klasses (diag)
     for (int src = 0; src < 3; src++) {
         uint64_t *arr = (src == 0) ? cList : (src == 1) ? cEnt : cP148;
         int n = (src == 0) ? nList : (src == 1) ? nEnt : nP148;
@@ -1129,7 +1146,16 @@ static void FFFloatLine(FFMemory *mem, uint64_t addr, const char *tag, char *out
             if (_playerKlass) {
                 uint64_t k = 0;
                 [mem read:entity to:&k size:8];
-                if (k != _playerKlass) { klassFail++; continue; }
+                if (k != _playerKlass) {
+                    klassFail++;
+                    if (nkf < 4) {
+                        BOOL kd = NO;
+                        for (int t = 0; t < nkf; t++) if (kfail[t] == k) { kd = YES; break; }
+                        if (!kd && k >= 0x100000000ULL && k <= 0x800000000ULL)
+                            kfail[nkf++] = k;
+                    }
+                    continue;
+                }
             }
             uint64_t tr = 0;
             [mem read:entity + OFF_ENTITY_TRANSFORM to:&tr size:8];
@@ -1159,10 +1185,12 @@ static void FFFloatLine(FFMemory *mem, uint64_t addr, const char *tag, char *out
     if (!_srcLogged && (nList + nEnt + nP148) > 0) {
         _srcLogged = YES;
         [self log:[NSString stringWithFormat:
-            @"psrc: L158=%d L160=%d L570=%d | nList=%d nEnt=%d nP148=%d add=%d klassFail=%d trFail=%d recy=%d noAttr=%d localInSrc=%d klass=0x%llX | raw158=0x%llX raw160=0x%llX raw570=0x%llX raw148=0x%llX",
+            @"psrc: L158=%d L160=%d L570=%d | nList=%d nEnt=%d nP148=%d add=%d klassFail=%d trFail=%d recy=%d noAttr=%d localInSrc=%d klass=0x%llX | raw158=0x%llX raw160=0x%llX raw570=0x%llX raw148=0x%llX | kfail=%llX %llX %llX %llX",
             src158, src160, src570, nList, nEnt, nP148,
             added, klassFail, trFail, recycled, noAttr, localSeen, _playerKlass,
-            rawL[0], rawL[1], rawL[2], rawD148]];
+            rawL[0], rawL[1], rawL[2], rawD148,
+            nkf > 0 ? kfail[0] : 0, nkf > 1 ? kfail[1] : 0,
+            nkf > 2 ? kfail[2] : 0, nkf > 3 ? kfail[3] : 0]];
     }
 
     // Calibrate AFTER loops: needs _probeNats (multi-entity distinctness)
