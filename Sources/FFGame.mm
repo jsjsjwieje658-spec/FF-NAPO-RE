@@ -134,7 +134,10 @@ static int32_t FFRepI(FFMemory *mem, uint64_t elem) {
     }
     self.hp = hp;
     self.maxHp = maxHp;
-    self.alive = (hp > 0);
+    // Unknown hp (no pool / no attr read: hp=0,max=0) ≠ dead — training
+    // targets and pool-less entities would all vanish (run79 dead=1 on
+    // every w=1 world-accept). Dead only when a pool reports hp<=0.
+    self.alive = (hp > 0) || (maxHp <= 0);
 
     // Recycled entity (Entity.m_Recycle @0x28) → treat as dead/gone
     uint8_t recycle = 0;
@@ -266,8 +269,10 @@ static int32_t FFRepI(FFMemory *mem, uint64_t elem) {
             p.maxHp = (int)FFRead32(repData + OFF_HP_MAX);
         }
         
-        // Read flags
-        p.alive = p.hp > 0 && !FFReadBOOL(player + OFF_IS_DEAD);
+        // Read flags — same unknown-hp rule as updateFromAddress:
+        // no repData (hp=max=0) → alive unless IS_DEAD says otherwise.
+        p.alive = (p.hp > 0 || p.maxHp <= 0) &&
+                  !FFReadBOOL(player + OFF_IS_DEAD);
         p.knocked = FFReadBOOL(player + OFF_PLAYER_IS_KNOCKED);
         
         // Read position from bone transform

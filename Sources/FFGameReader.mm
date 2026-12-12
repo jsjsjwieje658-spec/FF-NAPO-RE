@@ -720,6 +720,9 @@ extern "C" void *memmem(const void *haystack, size_t haystackLen,
 //   → native + _posOffset (auto-calibrated; engine fields stripped
 //      from il2cpp metadata so the offset is probed at runtime).
 // ============================================================
+// forward decls (defined below the reader helpers)
+static BOOL FFValidTripletW(float x, float y, float z);
+
 - (FFVector3)readWorldPos:(uint64_t)entity {
     FFVector3 v = {0, 0, 0};
     if (!entity || _posOffset <= 0) return v;
@@ -735,7 +738,10 @@ extern "C" void *memmem(const void *haystack, size_t haystackLen,
     if (_posOffZ > 0) [mem read:nat + _posOffZ to:&fz size:4];
     if (_posOffY > 0) [mem read:nat + _posOffY to:&fy size:4];
     if (!isfinite(fx) || !isfinite(fy) || !isfinite(fz)) return v;
-    if (fy < -200.f || fy > 500.f) fy = 0.f;   // height sanity (speed fields etc.)
+    if (fy < -200.f || fy > 2000.f) fy = 0.f;   // height sanity (was 500 — aircraft y=1102)
+    // W gate: reject (0,0,0)/config/pointer junk — callers skip pos=0
+    // instead of drawing boxes at the origin (run78 origin-boxes).
+    if (!FFValidTripletW(fx, fy, fz)) return v;
     v.x = fx; v.y = fy; v.z = fz;
     return v;
 }
@@ -1013,6 +1019,9 @@ static void FFFloatLine(FFMemory *mem, uint64_t addr, const char *tag, char *out
                 _calibAttempts, cBestOff]];
             return;
         }
+        [self log:[NSString stringWithFormat:
+            @"cam resolved @0x%X (%.1f,%.1f,%.1f)", camOff,
+            cam[0], cam[1], cam[2]]];
         // Distance recount vs the TRUE camera (<=2000 — kills leftover
         // pointer triplets, keeps aircraft ground/air entities).
         int validN = 0, distinctN = 0;
@@ -1033,20 +1042,26 @@ static void FFFloatLine(FFMemory *mem, uint64_t addr, const char *tag, char *out
                 sX[nSeen] = c3[0]; sZ[nSeen] = c3[2]; nSeen++; distinctN++;
             }
         }
-        if (validN >= 2 && distinctN >= 2) {
-            _posOffset = cBestOff;
-            _posOffY = cBestOff + 4;
-            _posOffZ = cBestOff + 8;
-            _camPos.x = cam[0]; _camPos.y = cam[1]; _camPos.z = cam[2];
-            _camNat = camNat;
-            _camPosOff = camOff;
-            _camCalibrated = YES;
-            [self log:[NSString stringWithFormat:
-                @"CALIB OK: x=0x%X y=0x%X z=0x%X score=%d validN=%d cam=(%.1f,%.1f,%.1f)@0x%X",
-                _posOffset, _posOffY, _posOffZ, cBestScore, validN,
-                _camPos.x, _camPos.y, _camPos.z, camOff]];
-            return;
-        }
+        // BOTH camera and entity positions live on native Transforms:
+        // readWorldPos chases entity -> Transform -> m_CachedPtr -> native
+        // and reads +_posOffset there, while the camera chain ends at the
+        // same native Transform class — so the camera's position offset
+        // IS the entity position offset. run79: the entity-probe
+        // validN>=2 gate never fired (raw entities carry no inline
+        // position; only the camera native does) while the camera
+        // fallback had already found the true offset — lock on it.
+        _posOffset = camOff;
+        _posOffY = camOff + 4;
+        _posOffZ = camOff + 8;
+        _camPos.x = cam[0]; _camPos.y = cam[1]; _camPos.z = cam[2];
+        _camNat = camNat;
+        _camPosOff = camOff;
+        _camCalibrated = YES;
+        [self log:[NSString stringWithFormat:
+            @"CALIB OK: x=0x%X y=0x%X z=0x%X score=%d validN=%d cam=(%.1f,%.1f,%.1f)@0x%X",
+            _posOffset, _posOffY, _posOffZ, cBestScore, validN,
+            _camPos.x, _camPos.y, _camPos.z, camOff]];
+        return;
     }
 
     // --- B) scalar scoring — ranks scattered candidates (top: line) ---
