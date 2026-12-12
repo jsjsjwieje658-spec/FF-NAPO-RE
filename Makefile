@@ -20,7 +20,7 @@ NAPOESP_FILES = \
     Sources/FFAntiDetect.mm
 
 NAPOESP_CFLAGS = -fobjc-arc -Wno-deprecated-declarations -Wno-unused-variable -Wno-unused-function
-NAPOESP_FRAMEWORKS = Foundation UIKit CoreGraphics CoreText QuartzCore IOKit
+NAPOESP_FRAMEWORKS = Foundation UIKit CoreGraphics CoreText QuartzCore IOKit CoreLocation
 NAPOESP_LIBRARIES =
 
 NAPOESP_INSTALL_PATH = /Applications

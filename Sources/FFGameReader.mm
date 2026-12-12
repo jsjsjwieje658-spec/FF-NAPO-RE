@@ -2,7 +2,9 @@
 #import "FFGame.h"
 #import "FFMemory.h"
 #import "FFCore.h"
+#import "FFConfig.h"
 #import "FFOffsets.h"
+#import <UIKit/UIKit.h>
 #include <math.h>
 #include <string.h>
 #ifndef memmem
@@ -36,6 +38,16 @@ extern "C" void *memmem(const void *haystack, size_t haystackLen,
     uint64_t _cachedClassAddr;    // GameFacade Il2CppClass (name-scan result)
     uint64_t _staticFieldsAddr;   // GameFacade static_fields block
     CFAbsoluteTime _lastFailAt;   // resolve backoff (anti-spam)
+
+    // Position/camera calibration (6r): engine Transform fields are stripped
+    // from metadata — native layout unknown → probe candidates once per match.
+    uint64_t _camMgr;             // MatchGame.m_CameraControllerManager
+    int      _posOffset;          // native Transform world-pos offset (calibrated)
+    FFVector3 _camPos;            // native camera world position (calibrated)
+    BOOL     _camCalibrated;      // per-match calibration done
+    BOOL     _posProbeLogged;     // probe dump once per match
+    float    _screenW, _screenH;  // app screen (projection target)
+    int      _localTeam;          // local player team id
 }
 
 + (instancetype)shared {
@@ -44,6 +56,10 @@ extern "C" void *memmem(const void *haystack, size_t haystackLen,
     dispatch_once(&once, ^{
         inst = [self new];
         inst->_cachedTdIdx = -1;
+        CGRect sc = [UIScreen mainScreen].bounds;
+        inst->_screenW = sc.size.width;
+        inst->_screenH = sc.size.height;
+        inst->_posOffset = (int)[[NSUserDefaults standardUserDefaults] integerForKey:@"napo.posOff"];
     });
     return inst;
 }
@@ -430,6 +446,22 @@ extern "C" void *memmem(const void *haystack, size_t haystackLen,
         }
     }
 
+    // ========================================================
+    // Camera controller manager (dump-verified: MatchGame+0xD8)
+    // ========================================================
+    uint64_t mgr = 0;
+    [mem read:_matchInstance + OFF_MATCH_CAMERA_MANAGER to:&mgr size:8];
+    if (mgr > 0x100000000ULL && mgr < 0x800000000ULL) {
+        _camMgr = mgr;
+        uint64_t camObj = 0;
+        [mem read:mgr + OFF_CAMMGR_CAMERA to:&camObj size:8];
+        [self log:[NSString stringWithFormat:@"CameraControllerManager: 0x%llX Camera*: 0x%llX",
+                    mgr, camObj]];
+    } else {
+        _camMgr = 0;
+        [self log:@"CameraControllerManager not at Match+0xD8"];
+    }
+
     [self resolveLocal];
 
     _resolved = YES;
@@ -557,7 +589,231 @@ extern "C" void *memmem(const void *haystack, size_t haystackLen,
 }
 
 // ============================================================
-// UPDATE PLAYERS — read entity list and build FFPlayer array
+// WORLD POSITION — Entity.m_CachedTransform@0x58 (managed)
+//   → Object.m_CachedPtr@0x10 (native Transform*)
+//   → native + _posOffset (auto-calibrated; engine fields stripped
+//      from il2cpp metadata so the offset is probed at runtime).
+// ============================================================
+- (FFVector3)readWorldPos:(uint64_t)entity {
+    FFVector3 v = {0, 0, 0};
+    if (!entity || _posOffset <= 0) return v;
+    FFMemory *mem = [FFMemory shared];
+    uint64_t tr = 0, nat = 0;
+    [mem read:entity + OFF_ENTITY_TRANSFORM to:&tr size:8];
+    if (tr < 0x100000000ULL || tr > 0x800000000ULL) return v;
+    [mem read:tr + OFF_MANAGED_CACHED_PTR to:&nat size:8];
+    if (nat < 0x100000000ULL || nat > 0x800000000ULL) return v;
+    float f[3] = {0, 0, 0};
+    if (![mem read:nat + _posOffset to:f size:12]) return v;
+    if (!isfinite(f[0]) || !isfinite(f[1]) || !isfinite(f[2])) return v;
+    v.x = f[0]; v.y = f[1]; v.z = f[2];
+    return v;
+}
+
+static BOOL FFValidTriplet(float x, float y, float z) {
+    if (!isfinite(x) || !isfinite(y) || !isfinite(z)) return NO;
+    if (fabsf(x) > 600.f || fabsf(z) > 600.f) return NO;   // FF map ~±500
+    if (y < -60.f || y > 260.f) return NO;                 // terrain/air range
+    if (fabsf(x) < 1.f && fabsf(z) < 1.f) return NO;       // exclude (0,0,0)-ish
+    return YES;
+}
+
+// Native-transform position candidates (layout varies across Unity versions)
+static const int kPosCand[] = {0x20, 0x28, 0x30, 0x40, 0x50, 0x60,
+                               0x70, 0x80, 0x90, 0xA0, 0xB0, 0xC0, 0xD0};
+static const int kPosCandN = sizeof(kPosCand) / sizeof(kPosCand[0]);
+
+// ============================================================
+// CALIBRATE — probe native Transform position offsets using
+// local player + camera as cross-validation (both must be in
+// range AND within 150 m of each other → picks the true layout).
+// ============================================================
+- (void)calibrate {
+    if (_camCalibrated) return;
+    FFMemory *mem = [FFMemory shared];
+
+    // Persisted offset from a previous successful run → trust it (fast path)
+    int persisted = (int)[[NSUserDefaults standardUserDefaults] integerForKey:@"napo.posOff"];
+    BOOL havePersisted = (persisted >= 0x20 && persisted <= 0x200);
+
+    // --- native transform of local player ---
+    uint64_t lTr = 0, lNat = 0;
+    if (_localPlayer) {
+        [mem read:_localPlayer + OFF_ENTITY_TRANSFORM to:&lTr size:8];
+        if (lTr > 0x100000000ULL) [mem read:lTr + OFF_MANAGED_CACHED_PTR to:&lNat size:8];
+    }
+    // --- native Camera* via CameraControllerManager ---
+    uint64_t camNat = 0;
+    if (_camMgr) {
+        uint64_t camObj = 0;
+        [mem read:_camMgr + OFF_CAMMGR_CAMERA to:&camObj size:8];
+        if (camObj > 0x100000000ULL)
+            [mem read:camObj + OFF_MANAGED_CACHED_PTR to:&camNat size:8];
+        // Fallback: camera transform via controller[0]
+        if (!camNat) {
+            uint64_t arr = 0;
+            [mem read:_camMgr + OFF_CAMMGR_CONTROLLERS to:&arr size:8];
+            if (arr > 0x100000000ULL) {
+                uint64_t base0 = 0;
+                [mem read:arr + OFF_ARRAY_DATA to:&base0 size:8];
+                if (base0 > 0x100000000ULL) {
+                    uint64_t cTr = 0;
+                    [mem read:base0 + OFF_CCB_CAMERA_TRANSFORM to:&cTr size:8];
+                    if (cTr > 0x100000000ULL)
+                        [mem read:cTr + OFF_MANAGED_CACHED_PTR to:&camNat size:8];
+                }
+            }
+        }
+    }
+
+    // --- probe candidate offsets on both native transforms ---
+    float lVals[kPosCandN][3] = {{0}};
+    float cVals[kPosCandN][3] = {{0}};
+    BOOL lOk[kPosCandN] = {NO}, cOk[kPosCandN] = {NO};
+    char probe[512]; int plen = 0;
+    plen += snprintf(probe + plen, sizeof(probe) - plen, "probe L:");
+    if (lNat) {
+        for (int i = 0; i < kPosCandN; i++) {
+            float f[3];
+            if ([mem read:lNat + kPosCand[i] to:f size:12]) {
+                lVals[i][0] = f[0]; lVals[i][1] = f[1]; lVals[i][2] = f[2];
+                lOk[i] = FFValidTriplet(f[0], f[1], f[2]);
+            }
+            if (plen < 400)
+                plen += snprintf(probe + plen, sizeof(probe) - plen,
+                    " %X=(%.0f,%.0f,%.0f)%c", kPosCand[i],
+                    lVals[i][0], lVals[i][1], lVals[i][2], lOk[i] ? '*' : ' ');
+        }
+    } else {
+        plen += snprintf(probe + plen, sizeof(probe) - plen, " (no native ptr)");
+    }
+    [self log:[NSString stringWithUTF8String:probe]];
+
+    plen = 0;
+    char probe2[512];
+    plen += snprintf(probe2, sizeof(probe2), "probe C:");
+    if (camNat) {
+        for (int i = 0; i < kPosCandN; i++) {
+            float f[3];
+            if ([mem read:camNat + kPosCand[i] to:f size:12]) {
+                cVals[i][0] = f[0]; cVals[i][1] = f[1]; cVals[i][2] = f[2];
+                cOk[i] = FFValidTriplet(f[0], f[1], f[2]);
+            }
+            if (plen < 400)
+                plen += snprintf(probe2 + plen, sizeof(probe2) - plen,
+                    " %X=(%.0f,%.0f,%.0f)%c", kPosCand[i],
+                    cVals[i][0], cVals[i][1], cVals[i][2], cOk[i] ? '*' : ' ');
+        }
+    } else {
+        plen += snprintf(probe2 + plen, sizeof(probe2) - plen, " (no native ptr)");
+    }
+    [self log:[NSString stringWithUTF8String:probe2]];
+
+    // --- cross-validate: pick (L,C) pair within 2..150 m, minimal distance ---
+    int bestOff = 0; float bestD = 1e9;
+    FFVector3 bestCam = {0, 0, 0};
+    for (int i = 0; i < kPosCandN; i++) {
+        if (!lOk[i]) continue;
+        for (int j = 0; j < kPosCandN; j++) {
+            if (!cOk[j]) continue;
+            float dx = lVals[i][0] - cVals[j][0];
+            float dy = lVals[i][1] - cVals[j][1];
+            float dz = lVals[i][2] - cVals[j][2];
+            float d = sqrtf(dx * dx + dy * dy + dz * dz);
+            if (d < 2.f || d > 150.f) continue;
+            if (d < bestD) {
+                bestD = d;
+                bestOff = kPosCand[i];
+                bestCam.x = cVals[j][0]; bestCam.y = cVals[j][1]; bestCam.z = cVals[j][2];
+            }
+        }
+    }
+
+    if (bestOff > 0) {
+        _posOffset = bestOff;
+        _camPos = bestCam;
+        _camCalibrated = YES;
+        [[NSUserDefaults standardUserDefaults] setInteger:bestOff forKey:@"napo.posOff"];
+        [self log:[NSString stringWithFormat:
+            @"CALIB OK: posOff=0x%X cam=(%.0f,%.0f,%.0f) d=%.1fm",
+            bestOff, _camPos.x, _camPos.y, _camPos.z, bestD]];
+        return;
+    }
+
+    // --- fallback: local-only single valid candidate ---
+    for (int i = 0; i < kPosCandN; i++) {
+        if (!lOk[i]) continue;
+        _posOffset = kPosCand[i];
+        // camera ≈ behind/above local (rough) so projection still works
+        _camPos.x = lVals[i][0]; _camPos.y = lVals[i][1] + 4.f; _camPos.z = lVals[i][2] - 6.f;
+        _camCalibrated = YES;
+        [self log:[NSString stringWithFormat:
+            @"CALIB fallback: posOff=0x%X (no cam pair) cam=approx", _posOffset]];
+        return;
+    }
+
+    // Nothing valid: keep persisted (or 0 → projection disabled this match)
+    if (havePersisted) {
+        _posOffset = persisted;
+        _camCalibrated = YES;   // don't re-probe every tick; positions may be off
+        [self log:[NSString stringWithFormat:@"CALIB: using persisted posOff=0x%X (unverified)", persisted]];
+    } else {
+        [self log:@"CALIB FAILED: no plausible position offsets (will retry)"];
+        // retry next tick but throttle: mark calibrated to avoid log spam, reset on match change
+        _camCalibrated = YES;
+        _posOffset = 0;
+    }
+}
+
+// ============================================================
+// PROJECT — camera-relative perspective (LH view via lookAt,
+// no z needed for 2D screen output).
+// ============================================================
+- (CGPoint)project:(FFVector3)pos {
+    CGPoint out = CGPointMake(-9999, -9999);
+    if (!_camCalibrated || _posOffset <= 0) return out;
+    FFVector3 eye = _camPos;
+    // target = local player head (camera always roughly looks at player in TPS)
+    FFVector3 tgt = {_localPos[0], _localPos[1], _localPos[2]};
+    tgt.y += 1.6f;
+    FFVector3 f = {tgt.x - eye.x, tgt.y - eye.y, tgt.z - eye.z};
+    float fl = sqrtf(f.x * f.x + f.y * f.y + f.z * f.z);
+    if (fl < 0.01f) return out;
+    f.x /= fl; f.y /= fl; f.z /= fl;
+    FFVector3 up = {0, 1, 0};
+    // s = f × up
+    FFVector3 s = {f.y * up.z - f.z * up.y,
+                   f.z * up.x - f.x * up.z,
+                   f.x * up.y - f.y * up.x};
+    float sl = sqrtf(s.x * s.x + s.y * s.y + s.z * s.z);
+    if (sl < 0.001f) return out;
+    s.x /= sl; s.y /= sl; s.z /= sl;
+    // u = s × f
+    FFVector3 u = {s.y * f.z - s.z * f.y,
+                   s.z * f.x - s.x * f.z,
+                   s.x * f.y - s.y * f.x};
+
+    float vx = pos.x - eye.x, vy = pos.y - eye.y, vz = pos.z - eye.z;
+    float x = vx * s.x + vy * s.y + vz * s.z;   // right
+    float y = vx * u.x + vy * u.y + vz * u.z;   // up
+    float z = vx * f.x + vy * f.y + vz * f.z;   // depth (must be > 0)
+    if (z < 0.5f) return out;                   // behind / too close
+
+    const float fovYDeg = 65.f;
+    float tanHalf = tanf(fovYDeg * 3.14159265f / 360.f);
+    float aspect = _screenW / _screenH;
+    float ndcX = (x / z) / (tanHalf * aspect);
+    float ndcY = (y / z) / tanHalf;
+    if (ndcX < -3 || ndcX > 3 || ndcY < -3 || ndcY > 3) return out;
+    out.x = (ndcX + 1.f) * 0.5f * _screenW;
+    out.y = (1.f - ndcY) * 0.5f * _screenH;
+    return out;
+}
+
+// ============================================================
+// UPDATE PLAYERS — read entity list, filter, project.
+// Cleanup rules (6r): dead → drop, recycled → drop, no attrs →
+// drop (loot/vehicles), empty name → drop, bad pos → drop.
 // ============================================================
 - (NSArray<FFPlayer *> *)updatePlayers {
     NSMutableArray<FFPlayer *> *players = [NSMutableArray array];
@@ -577,6 +833,8 @@ extern "C" void *memmem(const void *haystack, size_t haystackLen,
             _matchInstance = m;
             _entityList = 0;
             _localPlayer = 0;
+            _camCalibrated = NO;
+            _posProbeLogged = NO;
             _resolved = NO;   // re-run (fast: class/static/tdef all cached)
             if (![self resolve]) return players;
         }
@@ -586,6 +844,20 @@ extern "C" void *memmem(const void *haystack, size_t haystackLen,
     if (_entityList && !_localPlayer) [self resolveLocal];
 
     if (!_entityList) return players;
+
+    // Calibrate native-transform position + camera (once per match)
+    if (_localPlayer && !_camCalibrated) [self calibrate];
+
+    // Local player position/team (feeds projection lookAt + team check)
+    if (_localPlayer) {
+        FFVector3 lp = [self readWorldPos:_localPlayer];
+        if (lp.x != 0 || lp.y != 0 || lp.z != 0) {
+            _localPos[0] = lp.x; _localPos[1] = lp.y; _localPos[2] = lp.z;
+        }
+        int32_t lt = 0;
+        [[FFMemory shared] read:_localPlayer + OFF_PLAYER_TEAM to:&lt size:4];
+        _localTeam = lt;
+    }
 
     // Dictionary: _entries@0x18, _count@0x20 (header 0x10)
     uint64_t entries = 0;
@@ -619,6 +891,14 @@ extern "C" void *memmem(const void *haystack, size_t haystackLen,
                     uint64_t tr = 0;
                     [mem read:entity + OFF_ENTITY_TRANSFORM to:&tr size:8];
                     if (tr < 0x100000000ULL) continue;
+                    // Pre-filter: recycled entities out
+                    uint8_t recycle = 0;
+                    [mem readU8:entity + OFF_ENTITY_RECYCLE to:&recycle];
+                    if (recycle) continue;
+                    // Pre-filter: only Player-class objects have PlayerAttributes* here
+                    uint64_t attr = 0;
+                    [mem read:entity + OFF_PLAYER_ATTR to:&attr size:8];
+                    if (attr < 0x100000000ULL || attr > 0x800000000ULL) continue;
                     FFPlayer *p = [FFPlayer new];
                     [p updateFromAddress:entity];
                     if (p.address && p.address != _localPlayer) {
@@ -636,6 +916,12 @@ extern "C" void *memmem(const void *haystack, size_t haystackLen,
                 uint64_t tr = 0;
                 [mem read:entity + OFF_ENTITY_TRANSFORM to:&tr size:8];
                 if (tr < 0x100000000ULL) continue;
+                uint8_t recycle = 0;
+                [mem readU8:entity + OFF_ENTITY_RECYCLE to:&recycle];
+                if (recycle) continue;
+                uint64_t attr = 0;
+                [mem read:entity + OFF_PLAYER_ATTR to:&attr size:8];
+                if (attr < 0x100000000ULL || attr > 0x800000000ULL) continue;
                 FFPlayer *p = [FFPlayer new];
                 [p updateFromAddress:entity];
                 if (p.address && p.address != _localPlayer) {
@@ -645,8 +931,59 @@ extern "C" void *memmem(const void *haystack, size_t haystackLen,
         }
     }
 
-    NSLog(@"[GameReader] Found %lu players", (unsigned long)players.count);
-    return players;
+    // ============================================================
+    // CLEANUP + POSITIONS + PROJECTION (6r)
+    //   dead → drop, no attrs → drop (loot/vehicles), no name → drop,
+    //   bad position → drop; then world→screen for the overlay/aim.
+    // ============================================================
+    FFConfig *cfg = [FFConfig shared];
+    NSMutableArray<FFPlayer *> *final = [NSMutableArray array];
+    for (FFPlayer *p in players) {
+        // Dead / despawned → auto-remove from scan list (6r-a)
+        if (!p.alive) continue;
+        // Not a real player: +0x498 failed IL2CPP string validation
+        if (p.name.length == 0 || p.name.length > 64) continue;
+
+        // World position via calibrated native-transform chain
+        FFVector3 wp = [self readWorldPos:p.address];
+        if (!isfinite(wp.x) || !isfinite(wp.y) || !isfinite(wp.z)) continue;
+        if (fabsf(wp.x) > 1000.f || fabsf(wp.z) > 1000.f) continue;
+        if (fabsf(wp.x) < 0.01f && fabsf(wp.y) < 0.01f && fabsf(wp.z) < 0.01f) continue;
+        p.worldPos = wp;
+        FFVector3 hp3 = wp; hp3.y = wp.y + 1.6f;
+        FFVector3 cp3 = wp; cp3.y = wp.y + 1.15f;
+        p.headPos = hp3;
+        p.chestPos = cp3;
+
+        // Distance vs local player
+        float dx = wp.x - _localPos[0];
+        float dy = wp.y - _localPos[1];
+        float dz = wp.z - _localPos[2];
+        p.distance = sqrtf(dx * dx + dy * dy + dz * dz);
+        if (cfg.espMaxDistance > 0 && p.distance > cfg.espMaxDistance) continue;
+
+        // Teammate flag
+        p.isTeammate = (_localTeam >= 0 && p.team == _localTeam);
+
+        // Project → screen: sets EVERY property the overlay reads
+        CGPoint h = [self project:p.headPos];
+        CGPoint f = [self project:p.worldPos];
+        CGPoint c = [self project:p.chestPos];
+        p.headScreenX = h.x; p.headScreenY = h.y;
+        p.feetScreenX = f.x; p.feetScreenY = f.y;
+        p.chestScreenX = c.x; p.chestScreenY = c.y;
+        p.headScreen = h;
+        p.feetScreen = f;
+        p.center = CGPointMake((h.x + f.x) / 2, (h.y + f.y) / 2);
+        p.screenHeight = (float)fabs(h.y - f.y);
+
+        [final addObject:p];
+    }
+
+    NSLog(@"[GameReader] %lu entities → %lu players (alive+named) off=0x%X calib=%d",
+          (unsigned long)players.count, (unsigned long)final.count,
+          _posOffset, _camCalibrated);
+    return final;
 }
 
 // ============================================================
@@ -658,6 +995,15 @@ extern "C" void *memmem(const void *haystack, size_t haystackLen,
 
     FFPlayer *p = [FFPlayer new];
     [p updateFromAddress:_localPlayer];
+    // Fill positions via the calibrated chain (aim uses lp.headPos as source)
+    FFVector3 wp = [self readWorldPos:_localPlayer];
+    if (wp.x != 0 || wp.y != 0 || wp.z != 0) {
+        p.worldPos = wp;
+        FFVector3 h = wp; h.y = wp.y + 1.6f;
+        FFVector3 c = wp; c.y = wp.y + 1.15f;
+        p.headPos = h;
+        p.chestPos = c;
+    }
     return p;
 }
 
@@ -726,17 +1072,8 @@ extern "C" void *memmem(const void *haystack, size_t haystackLen,
 // ============================================================
 - (void)localPosition:(float *)outPos {
     if (!_localPlayer) return;
-
-    FFMemory *mem = [FFMemory shared];
-    uint64_t transform = 0;
-    [mem read:_localPlayer + OFF_ENTITY_TRANSFORM to:&transform size:8];
-    if (transform) {
-        uint64_t go = 0;
-        [mem read:transform + OFF_GO_TRANSFORM to:&go size:8];
-        if (go) {
-            [mem read:go + OFF_TRANSFORM_POS to:outPos size:12];
-        }
-    }
+    FFVector3 v = [self readWorldPos:_localPlayer];
+    outPos[0] = v.x; outPos[1] = v.y; outPos[2] = v.z;
 }
 
 @end

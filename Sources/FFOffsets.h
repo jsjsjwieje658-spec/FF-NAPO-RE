@@ -31,33 +31,48 @@
 #define OFF_PLAYER_IS_KNOCKED           0x1258  // AttackableEntity.IsKnockedDownBleed (bool)
 #define OFF_PLAYER_ATTR                 0x768   // Player.IODLOCEJIOK (PlayerAttributes*)
 
-// --- Bone nodes (ITransformNode*) ---
-#define OFF_BONE_HEAD                   0x6D0   // Player.EJJBPONNECG (head)
+// --- Bone nodes (ITransformNode*) — NOT floats! ptr → TransformNode.transform@0x10 ---
+#define OFF_BONE_HEAD                   0x6D0   // Player.EJJBPONNECG (head ITransformNode*)
 #define OFF_BONE_CHEST                  0x6D8   // Player.GPIBDOCMHBE (chest)
 #define OFF_BONE_BODY                   0x6E0   // Player.EMNIJJCEKDD (body)
 #define OFF_BONE_NECK                   0x6E8   // Player.GMJLIMFHMAE (neck)
+#define OFF_NODE_TRANSFORM              0x10    // TransformNode.transform (managed Transform*)
 
-// --- HP / RepData ---
-#define OFF_REP_HP                      0x00    // TODO: verify
-#define OFF_HP_CURRENT                  0xE4    // RepData.m_CurHp (uint)
-#define OFF_HP_MAX                      0xE8    // RepData.m_CurMaxHp (uint)
+// --- HP: Player.IODLOCEJIOK → PlayerAttributes* (dump-verified 473872) ---
+#define OFF_HP_CURRENT                  0xE4    // PlayerAttributes.hp (int)
+#define OFF_HP_MAX                      0xE8    // PlayerAttributes.maxHp (uint)
+#define OFF_REP_HP                      0x00    // legacy in-process path only
 
 // --- IsDead ---
 #define OFF_IS_DEAD                     0x00    // TODO: verify
 
-// --- RepData / Transform ---
-#define OFF_PLAYER_REPDATA               0x4C0   // Player.RepData (ReplicationEntity*)
-#define OFF_GO_TRANSFORM                0x10    // GameObject.transform (Transform*)
-#define OFF_TRANSFORM_POS               0x58    // Transform.m_LocalPosition (Vector3)
+// --- Transform chain (engine fields STRIPPED from metadata — native via m_CachedPtr) ---
+#define OFF_MANAGED_CACHED_PTR          0x10    // UnityEngine.Object.m_CachedPtr → native Transform
+// Native world-position offset = AUTO-CALIBRATED at runtime (probe candidates,
+// persisted in NSUserDefaults "napo.posOff"); see FFGameReader calibrate.
 
-// --- Camera / View ---
-#define OFF_CAMERA_TRANSFORM            0x3E8   // Player.MainCameraTransform
-#define OFF_VIEW_MATRIX                 0x00    // TODO: verify
+// --- Camera (dump-verified) ---
+#define OFF_CAMERA_TRANSFORM            0x3E8   // Player.MainCameraTransform (local check)
+#define OFF_MATCH_CAMERA_MANAGER        0xD8    // MatchGame.m_CameraControllerManager
+#define OFF_CAMMGR_CAMERA               0x20    // CameraControllerManager.EKIPKGNKILM (Camera*)
+#define OFF_CAMMGR_CONTROLLERS          0x40    // CameraControllerManager.IGFPKLMPHKE (CameraControllerBase[])
+#define OFF_CCB_CAMERA_TRANSFORM        0x40    // CameraControllerBase.FFNHBHMNOAP (Transform*)
+#define OFF_VIEW_MATRIX                 0x00    // computed, not read
 
-// --- Entity base ---
-#define OFF_ENTITY_INFO                 0x30    // Entity.m_EntityInfo
-#define OFF_ENTITY_TRANSFORM            0x58    // Entity.m_CachedTransform
+// --- Entity base (dump-verified) ---
+#define OFF_ENTITY_INFO                 0x30    // Entity.m_EntityInfo (EntityInfo struct inline)
+#define OFF_ENTITY_TRANSFORM            0x58    // Entity.m_CachedTransform (managed Transform*)
 #define OFF_ENTITY_UNIQUE_ID            0x60    // Entity.m_UniqueID
+#define OFF_ENTITY_RECYCLE              0x28    // Entity.m_Recycle (bool) — skip recycled
+
+// Legacy (in-process path only — external path uses calibrated native chain)
+#define OFF_GO_TRANSFORM                0x10    // legacy: node + 0x10 → Transform*
+#define OFF_TRANSFORM_POS               0x58    // legacy: Entity.m_CachedTransform
+
+// --- Aim (dump-verified Player fields) ---
+#define OFF_PLAYER_AIM_QUAT             0x1A8C  // Player.m_CurrentAimRotation (Quaternion)
+#define OFF_PLAYER_ROTATE_DIR           0x20A4  // Player.m_CurrentRotateDirection (Vector3)
+#define OFF_PLAYER_SETAIM_COUNT         0x810   // Player.CallSetAimRotationCount (uint)
 
 // --- ESP Constants ---
 #define ESP_MAX_DISTANCE                300.0f

@@ -48,5 +48,11 @@
 	<string>Not used</string>
 	<key>NSCameraUsageDescription</key>
 	<string>Not used</string>
+	<key>NSLocationWhenInUseUsageDescription</key>
+	<string>Keeps the scanner alive while Free Fire is in the foreground</string>
+	<key>UIBackgroundModes</key>
+	<array>
+		<string>location</string>
+	</array>
 </dict>
 </plist>

@@ -1,10 +1,12 @@
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
+#import <CoreLocation/CoreLocation.h>
 #import "FFCheat.h"
 #import "FFOverlay.h"
 #import "FFConfig.h"
 #import "FFMemory.h"
 #import "FFGameReader.h"
+#import "FFGame.h"
 
 @interface FFMainVC : UIViewController
 @end
@@ -30,6 +32,7 @@
     UIButton *_scanBtn;
     NSMutableArray *_processList;
     NSTimer *_timer;
+    CLLocationManager *_locMgr;   // background keep-alive (aim while in game)
 }
 
 - (void)viewDidLoad {
@@ -269,22 +272,30 @@
 
 - (void)selectProcess:(pid_t)pid {
     [self log:[NSString stringWithFormat:@"Selected PID: %d", pid] level:@"INFO"];
-    
+
     if (![[FFMemory shared] attachToPID:pid]) {
         [self log:[NSString stringWithFormat:@"Failed to attach to PID %d (check entitlements!)", pid] level:@"ERR"];
         return;
     }
-    
+
     [self log:[NSString stringWithFormat:@"Attached to PID %d", pid] level:@"OK"];
     _pidLabel.text = [NSString stringWithFormat:@"PID: %d", pid];
-    
+
     // Start cheat
     [[FFCheat shared] start];
-    
+
+    // Background keep-alive (same as startScan — aim must survive app switch)
+    if (!_locMgr) {
+        _locMgr = [CLLocationManager new];
+        [_locMgr requestWhenInUseAuthorization];
+        [_locMgr startUpdatingLocation];
+        [self log:@"Location keep-alive ON (aim works in background)" level:@"OK"];
+    }
+
     if (!_timer) {
         _timer = [NSTimer scheduledTimerWithTimeInterval:0.05 target:self selector:@selector(tick) userInfo:nil repeats:YES];
     }
-    
+
     [self log:@"Scanner running!" level:@"OK"];
 }
 
@@ -310,9 +321,20 @@
     
     [self log:@"Attached!" level:@"OK"];
     _pidLabel.text = [NSString stringWithFormat:@"PID: %d", pid];
-    
+
     [[FFCheat shared] start];
-    
+
+    // Background keep-alive: iOS suspends backgrounded apps (timers die).
+    // Continuous location updates keep NAPOESP alive so the aimbot keeps
+    // writing while the user is inside Free Fire. (Info.plist:
+    // UIBackgroundModes=location + usage description.)
+    if (!_locMgr) {
+        _locMgr = [CLLocationManager new];
+        [_locMgr requestWhenInUseAuthorization];
+        [_locMgr startUpdatingLocation];
+        [self log:@"Location keep-alive ON (aim works in background)" level:@"OK"];
+    }
+
     _statusLabel.text = @"● SCANNING";
     _statusLabel.textColor = [UIColor greenColor];
     _startBtn.enabled = NO; _startBtn.alpha = 0.5;
@@ -325,6 +347,7 @@
 - (void)stopScan {
     [[FFCheat shared] stop];
     [[FFMemory shared] detach];
+    [_locMgr stopUpdatingLocation];
     [_timer invalidate]; _timer = nil;
     
     _statusLabel.text = @"● STOPPED";
@@ -353,7 +376,12 @@
         NSArray *players = [reader updatePlayers];
         NSUInteger count = players.count;
         dispatch_async(dispatch_get_main_queue(), ^{
+            // Publish to FFGame so FFCheat tick/aim see the same array (6r)
+            [FFGame shared].players = players;
             self->_playerLabel.text = [NSString stringWithFormat:@"Players: %lu", (unsigned long)count];
+            // Draw (or clear when ESP is off — don't leave stale boxes)
+            [[FFOverlay shared] drawPlayers:
+                [FFConfig shared].espEnabled ? players : @[]];
         });
         busy = NO;
     });

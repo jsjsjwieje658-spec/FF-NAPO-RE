@@ -9,34 +9,58 @@
 - (void)updateFromAddress:(uint64_t)addr {
     self.address = addr;
     if (addr == 0) { self.alive = NO; return; }
+    FFMemory *mem = [FFMemory shared];
+
+    // Name — validity gate: loot/vehicles are NOT Player objects, their
+    // +0x498 is garbage → readIL2CPPString fails/empty → filtered by caller.
     uint64_t namePtr = 0;
-    if ([[FFMemory shared] readPtr:addr + OFF_PLAYER_NAME to:&namePtr] && namePtr)
-        self.name = [[FFMemory shared] readIL2CPPString:namePtr];
+    NSString *name = nil;
+    if ([mem readPtr:addr + OFF_PLAYER_NAME to:&namePtr] && namePtr)
+        name = [mem readIL2CPPString:namePtr];
+    self.name = name;
+
     int32_t team = 0;
-    [[FFMemory shared] read:addr + OFF_PLAYER_TEAM to:&team size:4];
+    [mem read:addr + OFF_PLAYER_TEAM to:&team size:4];
     self.team = team;
-    uint64_t repData = 0;
-    if ([[FFMemory shared] readPtr:addr + OFF_PLAYER_REPDATA to:&repData] && repData) {
-        int32_t hp = 0, maxHp = 0;
-        [[FFMemory shared] read:repData + OFF_REP_HP to:&hp size:4];
-        [[FFMemory shared] read:repData + OFF_REP_MAX_HP to:&maxHp size:4];
-        self.hp = hp; self.maxHp = maxHp; self.alive = (hp > 0);
+
+    // HP: Player+0x768 PlayerAttributes* → hp int@0xE4, maxHp uint@0xE8
+    // (dump.cs PlayerAttributes TypeDefIndex line 473872 — dump-verified).
+    // NOTE: 0x4C0 is a bool (JIAEBIHIKMI), NOT a RepData pointer.
+    uint64_t attr = 0;
+    [mem readPtr:addr + OFF_PLAYER_ATTR to:&attr];
+    if (attr > 0x100000000ULL && attr < 0x800000000ULL) {
+        int32_t hp = 0;
+        uint32_t maxHp = 0;
+        [mem read:attr + OFF_HP_CURRENT to:&hp size:4];
+        [mem read:attr + OFF_HP_MAX to:&maxHp size:4];
+        // Sanity gate: real FF HP lives in [1..20000] and hp ≈ maxHp.
+        // Garbage attr pointers land on random ints → rejected here.
+        if (hp < 0 || hp > 20000 || maxHp < 1 || maxHp > 20000 ||
+            hp > maxHp + 500) {
+            hp = 0; maxHp = 0;
+        }
+        self.hp = hp;
+        self.maxHp = (int)maxHp;
+        self.alive = (hp > 0);
+    } else {
+        self.hp = 0;
+        self.maxHp = 0;
+        self.alive = NO;   // no attributes → not spawned (loot/vehicle/wrong class)
     }
+
+    // Recycled entity (Entity.m_Recycle @0x28) → treat as dead/gone
+    uint8_t recycle = 0;
+    [mem readU8:addr + OFF_ENTITY_RECYCLE to:&recycle];
+    if (recycle) self.alive = NO;
+
     uint8_t flags = 0;
-    [[FFMemory shared] readU8:addr + OFF_PLAYER_IS_BOT to:&flags];
+    [mem readU8:addr + OFF_PLAYER_IS_BOT to:&flags];
     self.visible = (flags == 0);
-    [[FFMemory shared] readU8:addr + OFF_PLAYER_IS_KNOCKED to:&flags];
+    [mem readU8:addr + OFF_PLAYER_IS_KNOCKED to:&flags];
     self.knocked = (flags != 0);
-    float boneData[3];
-    if ([[FFMemory shared] read:addr + OFF_BONE_HEAD to:boneData size:12]) {
-        FFVector3 hp = self.headPos; hp.x=boneData[0]; hp.y=boneData[1]; hp.z=boneData[2]; self.headPos = hp;
-    }
-    if ([[FFMemory shared] read:addr + OFF_BONE_CHEST to:boneData size:12]) {
-        FFVector3 cp = self.chestPos; cp.x=boneData[0]; cp.y=boneData[1]; cp.z=boneData[2]; self.chestPos = cp;
-    }
-    if ([[FFMemory shared] read:addr + OFF_BONE_BODY to:boneData size:12]) {
-        FFVector3 wp = self.worldPos; wp.x=boneData[0]; wp.y=boneData[1]; wp.z=boneData[2]; self.worldPos = wp;
-    }
+
+    // Positions are filled by FFGameReader (chain:
+    // Entity.m_CachedTransform@0x58 → m_CachedPtr@0x10 → native → calibrated offset).
 }
 @end
 
