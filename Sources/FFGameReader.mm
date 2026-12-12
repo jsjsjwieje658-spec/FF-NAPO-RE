@@ -1029,7 +1029,7 @@ static void FFFloatLine(FFMemory *mem, uint64_t addr, const char *tag, char *out
     FFConfig *cfg = [FFConfig shared];
     NSMutableArray<FFPlayer *> *final = [NSMutableArray array];
     int skipDead = 0, skipName = 0, skipPos = 0, skipDist = 0;
-    static int samples = 2;   // skip-reason budget per 3 s stats window
+    static int samples = 0;   // skip-reason budget per 3 s stats window
     for (FFPlayer *p in players) {
         // Dead / despawned → auto-remove from scan list (6r-a)
         if (!p.alive) {
@@ -1115,7 +1115,7 @@ static void FFFloatLine(FFMemory *mem, uint64_t addr, const char *tag, char *out
     CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
     if (now - sLastStats > 3.0) {
         sLastStats = now;
-        samples = 2;   // refill skip-reason sample budget
+        samples = 0;   // new stats window: allow 2 fresh samples
         [self log:[NSString stringWithFormat:
             @"→ %lu alive+named / %lu entities (dead=%d name=%d pos=%d dist=%d) | off=0x%X calib=%d",
             (unsigned long)final.count, (unsigned long)players.count,
