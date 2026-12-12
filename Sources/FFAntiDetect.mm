@@ -40,10 +40,11 @@
 
 - (void)checkParent {
     pid_t current = getppid();
-    if (current != _originalParent || current == 1) {
-        NSLog(@"[AntiDetect] Parent changed (%d → %d), exiting!", _originalParent, current);
-        [_parentTimer invalidate];
-        exit(0);
+    // Standalone iOS app: ppid is always 1 (launchd) — the old `== 1 →
+    // exit(0)` here would self-kill the app. Log only, never exit.
+    if (current != _originalParent) {
+        NSLog(@"[AntiDetect] Parent changed (%d → %d) — standalone app, ignoring",
+              _originalParent, current);
     }
 }
 

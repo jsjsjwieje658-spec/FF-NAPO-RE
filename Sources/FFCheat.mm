@@ -25,7 +25,6 @@
 @implementation FFCheat {
     NSTimer *_tickTimer;
     NSTimer *_aimTimer;
-    pid_t _parentPID;
 }
 
 + (instancetype)shared {
@@ -42,7 +41,6 @@
         _aimFov = 15.0;
         _aimSmooth = 3.0;
         _aimTeamCheck = YES;
-        _parentPID = getppid();
     }
     return self;
 }
@@ -69,20 +67,10 @@
         target:self selector:@selector(tick) userInfo:nil repeats:YES];
     _aimTimer = [NSTimer scheduledTimerWithTimeInterval:0.033
         target:self selector:@selector(aimTick) userInfo:nil repeats:YES];
-    
-    // Parent monitor (anti-tamper)
-    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_BACKGROUND, 0), ^{
-        while (self->_running) {
-            pid_t cur = getppid();
-            if (cur != self->_parentPID || cur == 1) {
-                NSLog(@"[FFCheat] Parent died, shutting down");
-                [self stop];
-                exit(0);
-            }
-            sleep(2);
-        }
-    });
-    
+
+    // NOTE: parent-death monitor REMOVED — standalone iOS apps always have
+    // ppid == 1 (launchd), so the old `cur == 1 → exit(0)` self-killed the
+    // app ~2s after pressing Start (6s-r crash report).
     NSLog(@"[FFCheat] Started OK");
 }
 

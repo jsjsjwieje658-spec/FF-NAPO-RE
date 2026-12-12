@@ -340,6 +340,7 @@
     _startBtn.enabled = NO; _startBtn.alpha = 0.5;
     _stopBtn.enabled = YES; _stopBtn.alpha = 1.0;
     
+    if (_timer) { [_timer invalidate]; _timer = nil; }  // no double-timer leak
     _timer = [NSTimer scheduledTimerWithTimeInterval:0.5 target:self selector:@selector(tick) userInfo:nil repeats:YES];
     [self log:@"Scanner running!" level:@"OK"];
 }
