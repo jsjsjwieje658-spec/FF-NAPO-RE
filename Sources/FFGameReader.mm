@@ -50,6 +50,8 @@ extern "C" void *memmem(const void *haystack, size_t haystackLen,
     int      _localTeam;          // local player team id
     CFAbsoluteTime _lastCalibAt;  // calibrate retry throttle (5 s)
     int      _calibAttempts;      // per-match attempt counter (verbose ≤2, give up at 3)
+    uint64_t _probeNats[6];       // player native transforms (collected each tick)
+    int      _probeNatN;
 }
 
 + (instancetype)shared {
@@ -654,18 +656,16 @@ static void FFFloatLine(FFMemory *mem, uint64_t addr, const char *tag, char *out
 }
 
 // ============================================================
-// CALIBRATE — wide-probe native Transform offsets for BOTH the
-// local player transform and the camera transform (same il2cpp
-// class → same layout → require SAME offset valid on both, with
-// the two positions 2..150 m apart).
-// Camera source: Match+0xD8 mgr → controllers[] → [0]+0x40
-// CameraControllerBase.FFNHBHMNOAP (Transform*) — NOT Camera*,
-// whose native object holds near/far/fov config, not a position.
+// CALIBRATE — multi-entity distinctness scoring.
+// Real player positions DIFFER across entities; static config
+// vectors repeat identically. Score every 4-byte offset over the
+// player natives collected this tick (_probeNats, attr-filtered)
+// + the camera transform. The local player alone is unreliable:
+// in the lobby its transform sits at the origin (0,0,0), which
+// killed the old local↔camera pairing.
 // ============================================================
 - (void)calibrate {
     if (_camCalibrated) return;
-    // Retry every 5 s (lobby often has no in-world local position yet);
-    // full float dumps only on the first 2 attempts to keep the log clean.
     CFAbsoluteTime nowT = CFAbsoluteTimeGetCurrent();
     if (_lastCalibAt && nowT - _lastCalibAt < 5.0) return;
     _lastCalibAt = nowT;
@@ -676,19 +676,12 @@ static void FFFloatLine(FFMemory *mem, uint64_t addr, const char *tag, char *out
     int persisted = (int)[[NSUserDefaults standardUserDefaults] integerForKey:@"napo.posOff"];
     BOOL havePersisted = (persisted >= 0x10 && persisted <= 0x400);
 
-    // --- native transform of local player (m_CachedTransform → m_CachedPtr) ---
-    uint64_t lTr = 0, lNat = 0;
-    if (_localPlayer) {
-        [mem read:_localPlayer + OFF_ENTITY_TRANSFORM to:&lTr size:8];
-        if (lTr > 0x100000000ULL) [mem read:lTr + OFF_MANAGED_CACHED_PTR to:&lNat size:8];
-    }
-    // --- native CAMERA TRANSFORM (a Transform, same class as players) ---
+    // --- camera transform native (CameraControllerBase.FFNHBHMNOAP) ---
     uint64_t camNat = 0;
     if (_camMgr) {
         uint64_t arr = 0;
         [mem read:_camMgr + OFF_CAMMGR_CONTROLLERS to:&arr size:8];
         if (arr > 0x100000000ULL && arr < 0x800000000ULL) {
-            // il2cpp pointer-array data at +0x18 or +0x20 — try both
             const int dataOffs[2] = {0x18, 0x20};
             for (int d = 0; d < 2 && !camNat; d++) {
                 uint64_t base0 = 0;
@@ -699,132 +692,115 @@ static void FFFloatLine(FFMemory *mem, uint64_t addr, const char *tag, char *out
                 if (cTr < 0x100000000ULL || cTr > 0x800000000ULL) continue;
                 uint64_t nat = 0;
                 [mem read:cTr + OFF_MANAGED_CACHED_PTR to:&nat size:8];
-                if (nat > 0x100000000ULL && nat < 0x800000000ULL) {
-                    camNat = nat;
-                    [self log:[NSString stringWithFormat:
-                        @"cam transform: arr+0x%X base=0x%llX tr=0x%llX nat=0x%llX",
-                        dataOffs[d], base0, cTr, nat]];
-                }
+                if (nat > 0x100000000ULL && nat < 0x800000000ULL) camNat = nat;
             }
         }
-        if (!camNat) [self log:@"cam transform: controllers path failed"];
     }
 
-    if (!lNat) {
-        [self log:[NSString stringWithFormat:
-            @"CALIB: local native ptr missing (m_CachedTransform=0x%llX)", lTr]];
-        _camCalibrated = YES; _posOffset = 0;
-        return;
+    // --- ensure local's native is among the probe set (dedup) ---
+    uint64_t lTr = 0, lNat = 0;
+    if (_localPlayer) {
+        [mem read:_localPlayer + OFF_ENTITY_TRANSFORM to:&lTr size:8];
+        if (lTr > 0x100000000ULL) [mem read:lTr + OFF_MANAGED_CACHED_PTR to:&lNat size:8];
+        if (lNat > 0x100000000ULL && lNat < 0x800000000ULL && _probeNatN < 6) {
+            BOOL dup = NO;
+            for (int d = 0; d < _probeNatN; d++)
+                if (_probeNats[d] == lNat) { dup = YES; break; }
+            if (!dup) _probeNats[_probeNatN++] = lNat;
+        }
+    }
+    if (_probeNatN == 0) {
+        [self log:@"CALIB: no player natives to probe yet"];
+        return;   // retry next tick (throttled)
     }
 
     [self log:[NSString stringWithFormat:
-        @"chain: Ltr=0x%llX Lnat=0x%llX Cnat=0x%llX (try %d)",
-        lTr, lNat, camNat, _calibAttempts]];
+        @"chain: %d natives Ltr=0x%llX Lnat=0x%llX Cnat=0x%llX (try %d)",
+        _probeNatN, lTr, lNat, camNat, _calibAttempts]];
 
-    if (verbose) {
+    if (verbose && lNat) {
         char fl[560];
-        FFFloatLine(mem, lTr, "LT flt", fl, sizeof(fl));
-        [self log:[NSString stringWithUTF8String:fl]];
         FFFloatLine(mem, lNat, "L flt", fl, sizeof(fl));
         [self log:[NSString stringWithUTF8String:fl]];
+        if (_probeNatN > 1) {
+            FFFloatLine(mem, _probeNats[0], "E0 flt", fl, sizeof(fl));
+            [self log:[NSString stringWithUTF8String:fl]];
+        }
         if (camNat) {
             FFFloatLine(mem, camNat, "C flt", fl, sizeof(fl));
             [self log:[NSString stringWithUTF8String:fl]];
         }
     }
 
-    // --- wide probe: every 4 bytes ---
-    float lV[FF_PROBE_N][3]; BOOL lOk[FF_PROBE_N];
-    float cV[FF_PROBE_N][3]; BOOL cOk[FF_PROBE_N];
-    memset(lV, 0, sizeof(lV)); memset(cV, 0, sizeof(cV));
-    memset(lOk, 0, sizeof(lOk)); memset(cOk, 0, sizeof(cOk));
-
-    for (int i = 0; i < FF_PROBE_N; i++) {
-        int off = FF_PROBE_START + i * FF_PROBE_STEP;
-        float f[3];
-        if ([mem read:lNat + off to:f size:12]) {
-            lV[i][0] = f[0]; lV[i][1] = f[1]; lV[i][2] = f[2];
-            lOk[i] = FFValidTriplet(f[0], f[1], f[2]);
-        }
-        if (camNat && [mem read:camNat + off to:f size:12]) {
-            cV[i][0] = f[0]; cV[i][1] = f[1]; cV[i][2] = f[2];
-            cOk[i] = FFValidTriplet(f[0], f[1], f[2]);
-        }
-    }
-
-    // --- log ONLY valid candidates (compact); raw hex when nothing valid ---
-    char line[512]; int n;
-    n = snprintf(line, sizeof(line), "L ok:");
-    int nOk = 0;
-    for (int i = 0; i < FF_PROBE_N && n < 420; i++) {
-        if (!lOk[i]) continue;
-        nOk++;
-        n += snprintf(line + n, sizeof(line) - n, " %X=(%.0f,%.0f,%.0f)",
-                      FF_PROBE_START + i * FF_PROBE_STEP, lV[i][0], lV[i][1], lV[i][2]);
-    }
-    if (nOk == 0) {
-        char hex[320];
-        FFHexLine(mem, lNat, "L hex", hex, sizeof(hex));
-        snprintf(line, sizeof(line), "L ok: none | %s", hex);
-    }
-    [self log:[NSString stringWithUTF8String:line]];
-
-    if (camNat) {
-        n = snprintf(line, sizeof(line), "C ok:");
-        nOk = 0;
-        for (int i = 0; i < FF_PROBE_N && n < 420; i++) {
-            if (!cOk[i]) continue;
-            nOk++;
-            n += snprintf(line + n, sizeof(line) - n, " %X=(%.0f,%.0f,%.0f)",
-                          FF_PROBE_START + i * FF_PROBE_STEP, cV[i][0], cV[i][1], cV[i][2]);
-        }
-        if (nOk == 0) {
-            char hex[320];
-            FFHexLine(mem, camNat, "C hex", hex, sizeof(hex));
-            snprintf(line, sizeof(line), "C ok: none | %s", hex);
-        }
-        [self log:[NSString stringWithUTF8String:line]];
-    }
-
-    // --- SAME-OFFSET cross-validation (identical Transform layout) ---
-    int bestOff = 0; float bestD = 1e9f;
+    // --- score every offset: valid + DISTINCT across entities ---
+    int bestOff = 0, bestScore = 0;
+    BOOL bestDistinct = NO;
     FFVector3 bestCam = {0, 0, 0};
-    for (int i = 0; i < FF_PROBE_N; i++) {
-        if (!lOk[i] || !cOk[i]) continue;
-        float dx = lV[i][0] - cV[i][0];
-        float dy = lV[i][1] - cV[i][1];
-        float dz = lV[i][2] - cV[i][2];
-        float d = sqrtf(dx * dx + dy * dy + dz * dz);
-        if (d < 2.f || d > 200.f) continue;
-        if (d < bestD) {
-            bestD = d;
-            bestOff = FF_PROBE_START + i * FF_PROBE_STEP;
-            bestCam.x = cV[i][0]; bestCam.y = cV[i][1]; bestCam.z = cV[i][2];
+    char top[256]; int tn = snprintf(top, sizeof(top), "top:");
+    for (int off = FF_PROBE_START; off <= FF_PROBE_END; off += FF_PROBE_STEP) {
+        int valid = 0;
+        BOOL distinct = NO;
+        FFVector3 ref = {0, 0, 0};
+        BOOL haveRef = NO;
+        for (int n = 0; n < _probeNatN; n++) {
+            float t[3];
+            if (![mem read:_probeNats[n] + off to:t size:12]) continue;
+            if (!isfinite(t[0]) || !isfinite(t[1]) || !isfinite(t[2])) continue;
+            if (fabsf(t[0]) > 2000.f || fabsf(t[2]) > 2000.f) continue;
+            if (t[1] < -200.f || t[1] > 500.f) continue;
+            float mag = fabsf(t[0]) + fabsf(t[1]) + fabsf(t[2]);
+            if (mag < 0.5f) continue;            // exact-origin rows don't count
+            valid++;
+            if (!haveRef) { ref.x=t[0]; ref.y=t[1]; ref.z=t[2]; haveRef=YES; }
+            else {
+                float dx=t[0]-ref.x, dy=t[1]-ref.y, dz=t[2]-ref.z;
+                if (sqrtf(dx*dx+dy*dy+dz*dz) > 2.0f) distinct = YES;
+            }
         }
-    }
+        if (valid < 2) continue;
 
-    if (bestOff > 0) {
+        int score = valid * 10 + (distinct ? 50 : 0);
+        FFVector3 ct = {0, 0, 0};
+        BOOL camOk = NO;
+        if (camNat) {
+            float c[3];
+            if ([mem read:camNat + off to:c size:12] &&
+                isfinite(c[0]) && isfinite(c[1]) && isfinite(c[2]) &&
+                fabsf(c[0]) <= 2000.f && fabsf(c[2]) <= 2000.f &&
+                c[1] >= -200.f && c[1] <= 500.f &&
+                (fabsf(c[0]) + fabsf(c[1]) + fabsf(c[2])) >= 0.5f) {
+                camOk = YES;
+                ct.x=c[0]; ct.y=c[1]; ct.z=c[2];
+                score += 20;
+                if (c[1] >= 1.f && c[1] <= 150.f) score += 10;  // camera above ground
+            }
+        }
+        if (score > bestScore) {
+            bestScore = score;
+            bestOff = off;
+            bestDistinct = distinct;
+            if (camOk) bestCam = ct;
+        }
+        if (tn < 200)
+            tn += snprintf(top + tn, sizeof(top) - tn, " %X=%d", off, score);
+    }
+    if (verbose) [self log:[NSString stringWithUTF8String:top]];
+
+    if (bestOff > 0 && bestDistinct) {
         _posOffset = bestOff;
-        _camPos = bestCam;
+        if (bestCam.x != 0 || bestCam.y != 0 || bestCam.z != 0) {
+            _camPos = bestCam;
+        } else if (lNat) {
+            // no camera value at this offset → approximate behind local
+            float t[3] = {0, 0, 0};
+            [mem read:lNat + bestOff to:t size:12];
+            _camPos.x = t[0]; _camPos.y = t[1] + 4.f; _camPos.z = t[2] - 6.f;
+        }
         _camCalibrated = YES;
         [[NSUserDefaults standardUserDefaults] setInteger:bestOff forKey:@"napo.posOff"];
-        int li = (bestOff - FF_PROBE_START) / FF_PROBE_STEP;
         [self log:[NSString stringWithFormat:
-            @"CALIB OK: posOff=0x%X local=(%.0f,%.0f,%.0f) cam=(%.0f,%.0f,%.0f) d=%.1fm",
-            bestOff, lV[li][0], lV[li][1], lV[li][2],
-            _camPos.x, _camPos.y, _camPos.z, bestD]];
-        return;
-    }
-
-    // --- fallback: single valid local candidate (no camera cross-check) ---
-    for (int i = 0; i < FF_PROBE_N; i++) {
-        if (!lOk[i]) continue;
-        _posOffset = FF_PROBE_START + i * FF_PROBE_STEP;
-        _camPos.x = lV[i][0]; _camPos.y = lV[i][1] + 4.f; _camPos.z = lV[i][2] - 6.f;
-        _camCalibrated = YES;
-        [self log:[NSString stringWithFormat:
-            @"CALIB fallback: posOff=0x%X local=(%.0f,%.0f,%.0f) (no cam pair)",
-            _posOffset, lV[i][0], lV[i][1], lV[i][2]]];
+            @"CALIB OK: posOff=0x%X score=%d distinct=%d cam=(%.1f,%.1f,%.1f)",
+            bestOff, bestScore, bestDistinct, _camPos.x, _camPos.y, _camPos.z]];
         return;
     }
 
@@ -832,17 +808,20 @@ static void FFFloatLine(FFMemory *mem, uint64_t addr, const char *tag, char *out
         _posOffset = persisted;
         _camCalibrated = YES;
         [self log:[NSString stringWithFormat:@"CALIB: using persisted posOff=0x%X (unverified)", persisted]];
-    } else {
-        if (_calibAttempts < 3) {
-            [self log:[NSString stringWithFormat:
-                @"CALIB FAILED (try %d/3) — retrying in 5 s", _calibAttempts]];
-            return;   // _camCalibrated stays NO → retry (lobby may lack positions)
-        }
-        [self log:@"CALIB FAILED (3 tries) — see L flt/C flt/chain lines above"];
-        _camCalibrated = YES;
-        _posOffset = 0;
+        return;
     }
+    if (_calibAttempts < 3) {
+        [self log:[NSString stringWithFormat:
+            @"CALIB FAILED (try %d/3, best=0x%X score=%d) — retrying in 5 s",
+            _calibAttempts, bestOff, bestScore]];
+        return;   // retry: entities may not be in-world yet
+    }
+    [self log:[NSString stringWithFormat:
+        @"CALIB FAILED (3 tries) best=0x%X score=%d — see flt/top lines", bestOff, bestScore]];
+    _camCalibrated = YES;
+    _posOffset = 0;
 }
+
 
 
 // ============================================================
@@ -927,8 +906,8 @@ static void FFFloatLine(FFMemory *mem, uint64_t addr, const char *tag, char *out
 
     if (!_entityList) return players;
 
-    // Calibrate native-transform position + camera (once per match)
-    if (_localPlayer && !_camCalibrated) [self calibrate];
+    // NOTE: calibrate runs AFTER the entity loops below — it scores
+    // position offsets by distinctness across several player natives.
 
     // Local player position/team (feeds projection lookAt + team check)
     if (_localPlayer) {
@@ -957,6 +936,7 @@ static void FFFloatLine(FFMemory *mem, uint64_t addr, const char *tag, char *out
 
     [self log:[NSString stringWithFormat:@"Reading %d entities from 0x%llX (%@)",
                 count, entries, isDictionary ? @"Dictionary" : @"List"]];
+    _probeNatN = 0;   // refill each tick for calibrate
 
     if (isDictionary) {
         // Dictionary<uint, ReplicationEntity> iteration
@@ -981,6 +961,19 @@ static void FFFloatLine(FFMemory *mem, uint64_t addr, const char *tag, char *out
                     uint64_t attr = 0;
                     [mem read:entity + OFF_PLAYER_ATTR to:&attr size:8];
                     if (attr < 0x100000000ULL || attr > 0x800000000ULL) continue;
+                    // Collect native transform for calibrate (up to 6)
+                    if (_probeNatN < 6) {
+                        uint64_t tr2 = 0, nat2 = 0;
+                        [mem read:entity + OFF_ENTITY_TRANSFORM to:&tr2 size:8];
+                        if (tr2 > 0x100000000ULL && tr2 < 0x800000000ULL)
+                            [mem read:tr2 + OFF_MANAGED_CACHED_PTR to:&nat2 size:8];
+                        if (nat2 > 0x100000000ULL && nat2 < 0x800000000ULL) {
+                            BOOL dup = NO;
+                            for (int d = 0; d < _probeNatN; d++)
+                                if (_probeNats[d] == nat2) { dup = YES; break; }
+                            if (!dup) _probeNats[_probeNatN++] = nat2;
+                        }
+                    }
                     FFPlayer *p = [FFPlayer new];
                     [p updateFromAddress:entity];
                     if (p.address && p.address != _localPlayer) {
@@ -1004,6 +997,18 @@ static void FFFloatLine(FFMemory *mem, uint64_t addr, const char *tag, char *out
                 uint64_t attr = 0;
                 [mem read:entity + OFF_PLAYER_ATTR to:&attr size:8];
                 if (attr < 0x100000000ULL || attr > 0x800000000ULL) continue;
+                if (_probeNatN < 6) {
+                    uint64_t tr2 = 0, nat2 = 0;
+                    [mem read:entity + OFF_ENTITY_TRANSFORM to:&tr2 size:8];
+                    if (tr2 > 0x100000000ULL && tr2 < 0x800000000ULL)
+                        [mem read:tr2 + OFF_MANAGED_CACHED_PTR to:&nat2 size:8];
+                    if (nat2 > 0x100000000ULL && nat2 < 0x800000000ULL) {
+                        BOOL dup = NO;
+                        for (int d = 0; d < _probeNatN; d++)
+                            if (_probeNats[d] == nat2) { dup = YES; break; }
+                        if (!dup) _probeNats[_probeNatN++] = nat2;
+                    }
+                }
                 FFPlayer *p = [FFPlayer new];
                 [p updateFromAddress:entity];
                 if (p.address && p.address != _localPlayer) {
@@ -1013,6 +1018,9 @@ static void FFFloatLine(FFMemory *mem, uint64_t addr, const char *tag, char *out
         }
     }
 
+    // Calibrate AFTER loops: needs _probeNats (multi-entity distinctness)
+    if (!_camCalibrated && _probeNatN > 0) [self calibrate];
+
     // ============================================================
     // CLEANUP + POSITIONS + PROJECTION (6r)
     //   dead → drop, no attrs → drop (loot/vehicles), no name → drop,
@@ -1021,7 +1029,7 @@ static void FFFloatLine(FFMemory *mem, uint64_t addr, const char *tag, char *out
     FFConfig *cfg = [FFConfig shared];
     NSMutableArray<FFPlayer *> *final = [NSMutableArray array];
     int skipDead = 0, skipName = 0, skipPos = 0, skipDist = 0;
-    int samples = 0;   // detailed skip reasons: max 2 per stats window
+    static int samples = 2;   // skip-reason budget per 3 s stats window
     for (FFPlayer *p in players) {
         // Dead / despawned → auto-remove from scan list (6r-a)
         if (!p.alive) {
@@ -1030,6 +1038,18 @@ static void FFFloatLine(FFMemory *mem, uint64_t addr, const char *tag, char *out
                 [self log:[NSString stringWithFormat:
                     @"skip dead: hp=%d max=%d name=%@ attr=0x%llX",
                     p.hp, p.maxHp, p.name ?: @"(nil)", p.address]];
+                // Raw ints around the HP fields — proves whether hp sits
+                // at 0xE4/0xE8 or the offset is wrong (match-time check)
+                uint64_t attr = 0;
+                [[FFMemory shared] read:p.address + OFF_PLAYER_ATTR to:&attr size:8];
+                if (attr > 0x100000000ULL && attr < 0x800000000ULL) {
+                    int32_t raw[8] = {0};
+                    [[FFMemory shared] read:attr + 0xD8 to:raw size:32];
+                    [self log:[NSString stringWithFormat:
+                        @"attr+D8: %d %d %d %d | E4: %d %d %d %d",
+                        raw[0], raw[1], raw[2], raw[3],
+                        raw[4], raw[5], raw[6], raw[7]]];
+                }
             }
             continue;
         }
@@ -1095,6 +1115,7 @@ static void FFFloatLine(FFMemory *mem, uint64_t addr, const char *tag, char *out
     CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
     if (now - sLastStats > 3.0) {
         sLastStats = now;
+        samples = 2;   // refill skip-reason sample budget
         [self log:[NSString stringWithFormat:
             @"→ %lu alive+named / %lu entities (dead=%d name=%d pos=%d dist=%d) | off=0x%X calib=%d",
             (unsigned long)final.count, (unsigned long)players.count,
