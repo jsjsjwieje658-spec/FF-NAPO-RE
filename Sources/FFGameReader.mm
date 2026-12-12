@@ -725,24 +725,46 @@ static BOOL FFValidTripletW(float x, float y, float z);
 
 - (FFVector3)readWorldPos:(uint64_t)entity {
     FFVector3 v = {0, 0, 0};
-    if (!entity || _posOffset <= 0) return v;
+    if (!entity) return v;
     FFMemory *mem = [FFMemory shared];
-    uint64_t tr = 0, nat = 0;
-    [mem read:entity + OFF_ENTITY_TRANSFORM to:&tr size:8];
-    if (tr < 0x100000000ULL || tr > 0x800000000ULL) return v;
-    [mem read:tr + OFF_MANAGED_CACHED_PTR to:&nat size:8];
-    if (nat < 0x100000000ULL || nat > 0x800000000ULL) return v;
-    // Scattered scalars: x/z are world-scale, y is height (or 0).
-    float fx = 0, fy = 0, fz = 0;
-    if (![mem read:nat + _posOffset to:&fx size:4]) return v;
-    if (_posOffZ > 0) [mem read:nat + _posOffZ to:&fz size:4];
-    if (_posOffY > 0) [mem read:nat + _posOffY to:&fy size:4];
-    if (!isfinite(fx) || !isfinite(fy) || !isfinite(fz)) return v;
-    if (fy < -200.f || fy > 2000.f) fy = 0.f;   // height sanity (was 500 — aircraft y=1102)
-    // W gate: reject (0,0,0)/config/pointer junk — callers skip pos=0
-    // instead of drawing boxes at the origin (run78 origin-boxes).
-    if (!FFValidTripletW(fx, fy, fz)) return v;
-    v.x = fx; v.y = fy; v.z = fz;
+    // Path 1 (world entities): chase Transform -> m_CachedPtr -> native
+    // and read the locked camera offset (same native-Transform class).
+    if (_posOffset > 0) {
+        uint64_t tr = 0, nat = 0;
+        [mem read:entity + OFF_ENTITY_TRANSFORM to:&tr size:8];
+        if (tr >= 0x100000000ULL && tr <= 0x800000000ULL) {
+            [mem read:tr + OFF_MANAGED_CACHED_PTR to:&nat size:8];
+            if (nat >= 0x100000000ULL && nat <= 0x800000000ULL) {
+                float fx = 0, fy = 0, fz = 0;
+                if ([mem read:nat + _posOffset to:&fx size:4]) {
+                    if (_posOffZ > 0) [mem read:nat + _posOffZ to:&fz size:4];
+                    if (_posOffY > 0) [mem read:nat + _posOffY to:&fy size:4];
+                    if (isfinite(fx) && isfinite(fy) && isfinite(fz)) {
+                        if (fy < -200.f || fy > 2000.f) fy = 0.f;
+                        // W gate: reject (0,0,0)/config/pointer junk —
+                        // callers skip pos=0 instead of drawing origin
+                        // boxes (run78 origin-boxes).
+                        if (FFValidTripletW(fx, fy, fz)) {
+                            v.x = fx; v.y = fy; v.z = fz;
+                            return v;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // Path 2 (Player/roster layout): inline position @0xD0 — the local
+    // player shows D0:68.5 D4:11.4 D8:17.7 in run81 and lobby avatars
+    // were the same in run73. World entities have no float there, so
+    // this fails safely to zeros.
+    float ix = 0, iy = 0, iz = 0;
+    if ([mem read:entity + 0xD0 to:&ix size:4] &&
+        [mem read:entity + 0xD4 to:&iy size:4] &&
+        [mem read:entity + 0xD8 to:&iz size:4] &&
+        isfinite(ix) && isfinite(iy) && isfinite(iz) &&
+        FFValidTripletW(ix, iy, iz)) {
+        v.x = ix; v.y = iy; v.z = iz;
+    }
     return v;
 }
 
@@ -988,7 +1010,12 @@ static void FFFloatLine(FFMemory *mem, uint64_t addr, const char *tag, char *out
     }
     if (verbose) [self log:[NSString stringWithUTF8String:ctop]];
 
-    if (cBestOff > 0) {
+    // run81: was `if (cBestOff > 0)` — with an empty ctop (camera position
+    // is unique to the camera native, so validN>=2 never fires) the whole
+    // camera block was skipped and calibration waited forever. Resolve the
+    // camera whenever camNat exists; the coupled read needs cBestOff, the
+    // fallback scan does not.
+    if (camNat) {
         // Camera position: SAME offset on the camera transform (same Unity
         // Transform class -> same layout; run77 entity offset 0x58 ==
         // camera position offset 0x58). Coupled read avoids the shifted-
@@ -996,7 +1023,8 @@ static void FFFloatLine(FFMemory *mem, uint64_t addr, const char *tag, char *out
         // scan grabbed the neighbouring window).
         float cam[3] = {0, 0, 0};
         int camOff = 0;
-        if ([mem read:camNat + (uint64_t)cBestOff to:cam size:12] &&
+        if (cBestOff > 0 &&
+            [mem read:camNat + (uint64_t)cBestOff to:cam size:12] &&
             FFValidTripletW(cam[0], cam[1], cam[2]) && cam[1] >= 1.f) {
             camOff = cBestOff;
         } else {
@@ -1229,6 +1257,11 @@ static void FFFloatLine(FFMemory *mem, uint64_t addr, const char *tag, char *out
     if (_localPlayer) {
         FFVector3 lp = [self readWorldPos:_localPlayer];
         if (lp.x != 0 || lp.y != 0 || lp.z != 0) {
+            if (_localPos[0] == 0 && _localPos[1] == 0 && _localPos[2] == 0) {
+                [self log:[NSString stringWithFormat:
+                    @"local pos=(%.1f,%.1f,%.1f) off=0x%X",
+                    lp.x, lp.y, lp.z, _posOffset]];
+            }
             _localPos[0] = lp.x; _localPos[1] = lp.y; _localPos[2] = lp.z;
         }
         int32_t lt = 0;
