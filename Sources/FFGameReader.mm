@@ -813,7 +813,9 @@ static BOOL FFValidTripletW(float x, float y, float z) {
     if (y < -200.f || y > 2000.f) return NO;
     float mn = x < y ? (x < z ? x : z) : (y < z ? y : z);
     float mx = x > y ? (x > z ? x : z) : (y > z ? y : z);
-    if (mx - mn < 0.5f) return NO;
+    // spread >= 2 (was 0.5): run78 locked config (1.0,1.0,0.0) at 0x128 —
+    // real world positions are metres apart, config vectors are not.
+    if (mx - mn < 2.f) return NO;
     int big = (fabsf(x) >= 1.f) + (fabsf(y) >= 1.f) + (fabsf(z) >= 1.f);
     if (big < 2) return NO;
     return YES;
@@ -903,16 +905,9 @@ static void FFFloatLine(FFMemory *mem, uint64_t addr, const char *tag, char *out
     if (_localPlayer) {
         [mem read:_localPlayer + OFF_ENTITY_TRANSFORM to:&lTr size:8];
         if (lTr > 0x100000000ULL) [mem read:lTr + OFF_MANAGED_CACHED_PTR to:&lNat size:8];
-        if (lNat > 0x100000000ULL && lNat < 0x800000000ULL && _probeNatN < 6) {
-            BOOL dup = NO;
-            for (int d = 0; d < _probeNatN; d++)
-                if (_probeNats[d] == lNat) { dup = YES; break; }
-            if (!dup) {
-                _probeSrc[_probeNatN] = 3;
-                _probeEnt[_probeNatN] = _localPlayer;
-                _probeNats[_probeNatN++] = lNat;
-            }
-        }
+        // NOTE: local is NOT probed — its roster transform has no world
+        // position (run77 L flt empty); it only wastes a probe slot that
+        // a positioned world-entity backup could use.
     }
     if (_probeNatN == 0) {
         [self log:@"CALIB: no player natives to probe yet"];
@@ -996,9 +991,7 @@ static void FFFloatLine(FFMemory *mem, uint64_t addr, const char *tag, char *out
         float cam[3] = {0, 0, 0};
         int camOff = 0;
         if ([mem read:camNat + (uint64_t)cBestOff to:cam size:12] &&
-            isfinite(cam[0]) && isfinite(cam[1]) && isfinite(cam[2]) &&
-            cam[1] >= 1.f && cam[1] <= 2000.f &&
-            fabsf(cam[0]) <= 5000.f && fabsf(cam[2]) <= 5000.f) {
+            FFValidTripletW(cam[0], cam[1], cam[2]) && cam[1] >= 1.f) {
             camOff = cBestOff;
         } else {
             // Fallback: legacy ascending window scan (states where the
@@ -1006,9 +999,9 @@ static void FFFloatLine(FFMemory *mem, uint64_t addr, const char *tag, char *out
             for (int off = 0x10; off <= 0x3F4 && !camOff; off += 4) {
                 float c[3];
                 if (![mem read:camNat + (uint64_t)off to:c size:12]) continue;
-                if (isfinite(c[0]) && isfinite(c[1]) && isfinite(c[2]) &&
-                    c[1] >= 1.f && c[1] <= 2000.f &&
-                    fabsf(c[0]) <= 5000.f && fabsf(c[2]) <= 5000.f) {
+                // W (spread>=2) + y>=1: rejects config windows like
+                // (0.0, 1.0, -0.2) that passed the old inline check.
+                if (FFValidTripletW(c[0], c[1], c[2]) && c[1] >= 1.f) {
                     cam[0] = c[0]; cam[1] = c[1]; cam[2] = c[2];
                     camOff = off;
                 }
@@ -1373,6 +1366,7 @@ static void FFFloatLine(FFMemory *mem, uint64_t addr, const char *tag, char *out
         for (int ci = 0; ci < n; ci++) {
             uint64_t entity = arr[ci];
             BOOL fromWorld = NO;   // accepted via world-name gate (skip attr)
+            NSString *worldTag = nil; // klass-name display when no nickname
             if (entity == _localPlayer) { localSeen = YES; continue; }
             BOOL dup = NO;
             for (FFPlayer *q in players) if (q.address == entity) { dup = YES; break; }
@@ -1413,6 +1407,18 @@ static void FFFloatLine(FFMemory *mem, uint64_t addr, const char *tag, char *out
                                 if (s.length >= 2 && s.length <= 64) wn = s;
                             }
                         }
+                        if (!wn) {
+                            // klass name may reveal a Player subclass the
+                            // parent-walk missed (run78 kfn=
+                            // Player_TrainingHumanTarget)
+                            NSString *kn = FFKlassName(mem, k);
+                            if (kn.length && [kn rangeOfString:@"Player"
+                                    options:NSCaseInsensitiveSearch].location
+                                        != NSNotFound) {
+                                wn = kn;
+                                worldTag = kn;   // display fallback
+                            }
+                        }
                         if (wn) { accepted = YES; worldAcc++; fromWorld = YES; }
                         else { klassFail++; continue; }
                     }
@@ -1449,6 +1455,8 @@ static void FFFloatLine(FFMemory *mem, uint64_t addr, const char *tag, char *out
             }
             FFPlayer *p = [FFPlayer new];
             [p updateFromAddress:entity];
+            if (fromWorld && p.name.length == 0 && worldTag.length)
+                p.name = worldTag;   // klass-name display (kfn path)
             if (p.address) { [players addObject:p]; added++; }
         }
     }
