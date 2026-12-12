@@ -56,16 +56,27 @@ static int32_t FFRepI(FFMemory *mem, uint64_t elem) {
     if (items > 0x100000000ULL && items < 0x800000000ULL) {
         int32_t alen = 0;
         [mem read:items + 0x18 to:&alen size:4];
-        if (alen >= (PRI_VAR_MAXHP + 1) && alen <= 300) {
-            uint64_t eCur = 0, eMax = 0;
-            [mem read:items + 0x20 + (uint64_t)PRI_VAR_HP * 8 to:&eCur size:8];
-            [mem read:items + 0x20 + (uint64_t)PRI_VAR_MAXHP * 8 to:&eMax size:8];
-            hp = FFRepI(mem, eCur);
-            maxHp = FFRepI(mem, eMax);
-            hpFromPool = (hp >= 1 && hp <= 20000 && maxHp >= 1 && maxHp <= 20000 &&
-                          hp <= maxHp + 500);
-            if (!hpFromPool && hp >= 1 && hp <= 20000) {
-                maxHp = hp;   // max not replicated yet → assume full
+        if (alen >= 140 && alen <= 300) {
+            // Candidate indices (setter proof = 23; runtime dumps show
+            // 113/136/112 as constant-100 stats — take first sane pair).
+            static const int hpIdx[5]  = {PRI_VAR_HP, 113, 136, 112, 50};
+            static const int maxIdx[6] = {PRI_VAR_MAXHP, 137, 138, 52, 112, 113};
+            for (int i = 0; i < 5 && hp == 0; i++) {
+                if (hpIdx[i] >= alen) continue;
+                uint64_t e = 0;
+                [mem read:items + 0x20 + (uint64_t)hpIdx[i] * 8 to:&e size:8];
+                int32_t v = FFRepI(mem, e);
+                if (v >= 1 && v <= 20000) hp = v;
+            }
+            for (int i = 0; i < 6 && maxHp == 0; i++) {
+                if (maxIdx[i] >= alen) continue;
+                uint64_t e = 0;
+                [mem read:items + 0x20 + (uint64_t)maxIdx[i] * 8 to:&e size:8];
+                int32_t v = FFRepI(mem, e);
+                if (v >= hp && v <= 20000) maxHp = v;
+            }
+            if (hp >= 1 && hp <= 20000) {
+                if (maxHp < hp) maxHp = hp;   // max not replicated → assume full
                 hpFromPool = YES;
             }
         }

@@ -42,7 +42,9 @@ extern "C" void *memmem(const void *haystack, size_t haystackLen,
     // Position/camera calibration (6r): engine Transform fields are stripped
     // from metadata — native layout unknown → probe candidates once per match.
     uint64_t _camMgr;             // MatchGame.m_CameraControllerManager
-    int      _posOffset;          // native Transform world-pos offset (calibrated)
+    int      _posOffset;          // native world-pos X offset (calibrated)
+    int      _posOffZ;            // scattered layout: x@_posOffset y@_posOffY z@_posOffZ
+    int      _posOffY;
     FFVector3 _camPos;            // native camera world position (calibrated)
     BOOL     _camCalibrated;      // per-match calibration done
     BOOL     _posProbeLogged;     // probe dump once per match
@@ -66,7 +68,9 @@ extern "C" void *memmem(const void *haystack, size_t haystackLen,
         CGRect sc = [UIScreen mainScreen].bounds;
         inst->_screenW = sc.size.width;
         inst->_screenH = sc.size.height;
-        inst->_posOffset = (int)[[NSUserDefaults standardUserDefaults] integerForKey:@"napo.posOff"];
+        inst->_posOffset = 0;   // stale persisted offsets were lobby garbage
+        inst->_posOffZ = 0;
+        inst->_posOffY = 0;
     });
     return inst;
 }
@@ -716,11 +720,34 @@ extern "C" void *memmem(const void *haystack, size_t haystackLen,
     if (tr < 0x100000000ULL || tr > 0x800000000ULL) return v;
     [mem read:tr + OFF_MANAGED_CACHED_PTR to:&nat size:8];
     if (nat < 0x100000000ULL || nat > 0x800000000ULL) return v;
-    float f[3] = {0, 0, 0};
-    if (![mem read:nat + _posOffset to:f size:12]) return v;
-    if (!isfinite(f[0]) || !isfinite(f[1]) || !isfinite(f[2])) return v;
-    v.x = f[0]; v.y = f[1]; v.z = f[2];
+    // Scattered scalars: x/z are world-scale, y is height (or 0).
+    float fx = 0, fy = 0, fz = 0;
+    if (![mem read:nat + _posOffset to:&fx size:4]) return v;
+    if (_posOffZ > 0) [mem read:nat + _posOffZ to:&fz size:4];
+    if (_posOffY > 0) [mem read:nat + _posOffY to:&fy size:4];
+    if (!isfinite(fx) || !isfinite(fy) || !isfinite(fz)) return v;
+    if (fy < -200.f || fy > 500.f) fy = 0.f;   // height sanity (speed fields etc.)
+    v.x = fx; v.y = fy; v.z = fz;
     return v;
+}
+
+// Walk runtime klass parent chain (parent ptr among +0x40..+0x58, v31
+// layout varies by build) — accept if any hop == the local Player klass.
+static BOOL FFIsSubclass(FFMemory *mem, uint64_t k, uint64_t base) {
+    if (!k || k < 0x100000000ULL || k > 0x800000000ULL) return NO;
+    for (int hop = 0; hop < 5; hop++) {
+        uint64_t nxt = 0;
+        for (int po = 0; po < 4; po++) {
+            uint64_t q = 0;
+            [mem read:k + 0x40 + (uint64_t)po * 8 to:&q size:8];
+            if (q == base) return YES;
+            if (!nxt && q >= 0x100000000ULL && q <= 0x800000000ULL && q != k)
+                nxt = q;
+        }
+        if (!nxt) return NO;
+        k = nxt;
+    }
+    return NO;
 }
 
 static BOOL FFValidTriplet(float x, float y, float z) {
@@ -845,46 +872,38 @@ static void FFFloatLine(FFMemory *mem, uint64_t addr, const char *tag, char *out
         }
     }
 
-    // --- score every offset: valid + DISTINCT across entities ---
+    // --- score every offset: SCALAR world-scale distinctness ---
+    // Position is SCATTERED on this native (x@0x28, z@0xF8, y@0x108 in
+    // observed dumps) — contiguous triplets never validate. Score each
+    // offset by how many natives hold a distinct world-scale scalar.
     int bestOff = 0, bestScore = 0;
     BOOL bestDistinct = NO;
     FFVector3 bestCam = {0, 0, 0};
+    int zOff = 0, zScore = 0;
     char top[256]; int tn = snprintf(top, sizeof(top), "top:");
     for (int off = FF_PROBE_START; off <= FF_PROBE_END; off += FF_PROBE_STEP) {
-        int valid = 0;
-        BOOL distinct = NO;
-        FFVector3 ref = {0, 0, 0};
-        BOOL haveRef = NO;
+        int worldN = 0, distinctN = 0;
+        float seen[6]; int nSeen = 0;
         for (int n = 0; n < _probeNatN; n++) {
-            float t[3];
-            if (![mem read:_probeNats[n] + off to:t size:12]) continue;
-            if (!FFValidTriplet(t[0], t[1], t[2])) continue;
-            valid++;
-            if (!haveRef) { ref.x=t[0]; ref.y=t[1]; ref.z=t[2]; haveRef=YES; }
-            else {
-                float dx=t[0]-ref.x, dy=t[1]-ref.y, dz=t[2]-ref.z;
-                if (sqrtf(dx*dx+dy*dy+dz*dz) > 2.0f) distinct = YES;
-            }
+            float f = 0;
+            if (![mem read:_probeNats[n] + off to:&f size:4]) continue;
+            if (!isfinite(f) || fabsf(f) < 50.f || fabsf(f) > 20000.f) continue;
+            worldN++;
+            BOOL dup = NO;
+            for (int s = 0; s < nSeen; s++)
+                if (fabsf(seen[s] - f) < 2.f) { dup = YES; break; }
+            if (!dup && nSeen < 6) { seen[nSeen++] = f; distinctN++; }
         }
-        if (valid < 2) continue;
-
-        int score = valid * 10 + (distinct ? 50 : 0);
-        FFVector3 ct = {0, 0, 0};
-        BOOL camOk = NO;
-        if (camNat) {
-            float c[3];
-            if ([mem read:camNat + off to:c size:12] && FFValidTriplet(c[0], c[1], c[2])) {
-                camOk = YES;
-                ct.x=c[0]; ct.y=c[1]; ct.z=c[2];
-                score += 20;
-                if (c[1] >= 1.f && c[1] <= 150.f) score += 10;  // camera above ground
-            }
-        }
+        if (worldN < 2 || distinctN < 2) continue;
+        int score = worldN * 10 + distinctN * 10;
         if (score > bestScore) {
+            zOff = bestOff; zScore = bestScore;      // demote old best → 2nd
             bestScore = score;
             bestOff = off;
-            bestDistinct = distinct;
-            if (camOk) bestCam = ct;
+            bestDistinct = YES;
+        } else if (score > zScore) {
+            zScore = score;
+            zOff = off;
         }
         if (tn < 200)
             tn += snprintf(top + tn, sizeof(top) - tn, " %X=%d", off, score);
@@ -893,18 +912,32 @@ static void FFFloatLine(FFMemory *mem, uint64_t addr, const char *tag, char *out
 
     if (bestOff > 0 && bestDistinct) {
         _posOffset = bestOff;
-        if (bestCam.x != 0 || bestCam.y != 0 || bestCam.z != 0) {
-            _camPos = bestCam;
-        } else if (lNat) {
-            // no camera value at this offset → approximate behind local
-            float t[3] = {0, 0, 0};
-            [mem read:lNat + bestOff to:t size:12];
-            _camPos.x = t[0]; _camPos.y = t[1] + 4.f; _camPos.z = t[2] - 6.f;
+        _posOffZ = (zOff > 0) ? zOff : bestOff;
+        // y: prefer 0x108 (observed height slot), verify range on any probe
+        _posOffY = 0;
+        int yCands[2] = {0x108, 0x10C};
+        for (int i = 0; i < 2 && !_posOffY; i++) {
+            for (int n = 0; n < _probeNatN; n++) {
+                float f = 0;
+                if ([mem read:_probeNats[n] + yCands[i] to:&f size:4] &&
+                    isfinite(f) && fabsf(f) >= 0.01f && fabsf(f) <= 500.f) {
+                    _posOffY = yCands[i];
+                    break;
+                }
+            }
+        }
+        if (lNat) {
+            // camera ≈ behind local (relative camera; no world triplet here)
+            float fx = 0, fz = 0;
+            [mem read:lNat + _posOffset to:&fx size:4];
+            [mem read:lNat + _posOffZ to:&fz size:4];
+            _camPos.x = fx; _camPos.y = 4.f; _camPos.z = fz - 6.f;
         }
         _camCalibrated = YES;
         [self log:[NSString stringWithFormat:
-            @"CALIB OK: posOff=0x%X score=%d distinct=%d cam=(%.1f,%.1f,%.1f)",
-            bestOff, bestScore, bestDistinct, _camPos.x, _camPos.y, _camPos.z]];
+            @"CALIB OK: x=0x%X z=0x%X y=0x%X score=%d distinct=%d cam=(%.1f,%.1f,%.1f)",
+            _posOffset, _posOffZ, _posOffY, bestScore, bestDistinct,
+            _camPos.x, _camPos.y, _camPos.z]];
         return;
     }
 
@@ -918,6 +951,8 @@ static void FFFloatLine(FFMemory *mem, uint64_t addr, const char *tag, char *out
         @"CALIB FAILED (3 tries) best=0x%X score=%d — see flt/top lines", bestOff, bestScore]];
     _camCalibrated = YES;
     _posOffset = 0;
+    _posOffZ = 0;
+    _posOffY = 0;
 }
 
 
@@ -1153,6 +1188,7 @@ static void FFFloatLine(FFMemory *mem, uint64_t addr, const char *tag, char *out
     int klassFail = 0, trFail = 0, recycled = 0, noAttr = 0, added = 0;
     BOOL localSeen = NO;
     uint64_t kfail[4]; int nkf = 0;   // distinct rejected klasses (diag)
+    uint64_t ksub[4];  int nks = 0;   // klasses accepted as Player-subclass
     for (int src = 0; src < 3; src++) {
         uint64_t *arr = (src == 0) ? cList : (src == 1) ? cEnt : cP148;
         int n = (src == 0) ? nList : (src == 1) ? nEnt : nP148;
@@ -1166,14 +1202,24 @@ static void FFFloatLine(FFMemory *mem, uint64_t addr, const char *tag, char *out
                 uint64_t k = 0;
                 [mem read:entity to:&k size:8];
                 if (k != _playerKlass) {
-                    klassFail++;
-                    if (nkf < 4) {
-                        BOOL kd = NO;
-                        for (int t = 0; t < nkf; t++) if (kfail[t] == k) { kd = YES; break; }
-                        if (!kd && k >= 0x100000000ULL && k <= 0x800000000ULL)
-                            kfail[nkf++] = k;
+                    BOOL accepted = NO;
+                    for (int t = 0; t < nks; t++) if (ksub[t] == k) { accepted = YES; break; }
+                    if (!accepted) {
+                        BOOL knownBad = NO;
+                        for (int t = 0; t < nkf; t++) if (kfail[t] == k) { knownBad = YES; break; }
+                        if (!knownBad) {
+                            // new klass: maybe a Player SUBCLASS (run71 kfail
+                            // showed 2 unknown klasses among 16 rejects)
+                            if (FFIsSubclass(mem, k, _playerKlass)) {
+                                if (nks < 4) ksub[nks++] = k;
+                                accepted = YES;
+                            } else if (nkf < 4 &&
+                                       k >= 0x100000000ULL && k <= 0x800000000ULL) {
+                                kfail[nkf++] = k;
+                            }
+                        }
                     }
-                    continue;
+                    if (!accepted) { klassFail++; continue; }
                 }
             }
             uint64_t tr = 0;
