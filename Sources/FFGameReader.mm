@@ -48,6 +48,8 @@ extern "C" void *memmem(const void *haystack, size_t haystackLen,
     BOOL     _posProbeLogged;     // probe dump once per match
     float    _screenW, _screenH;  // app screen (projection target)
     int      _localTeam;          // local player team id
+    CFAbsoluteTime _lastCalibAt;  // calibrate retry throttle (5 s)
+    int      _calibAttempts;      // per-match attempt counter (verbose ≤2, give up at 3)
 }
 
 + (instancetype)shared {
@@ -612,8 +614,8 @@ extern "C" void *memmem(const void *haystack, size_t haystackLen,
 
 static BOOL FFValidTriplet(float x, float y, float z) {
     if (!isfinite(x) || !isfinite(y) || !isfinite(z)) return NO;
-    if (fabsf(x) > 800.f || fabsf(z) > 800.f) return NO;   // FF map bounds
-    if (y < -60.f || y > 300.f) return NO;                 // terrain/air range
+    if (fabsf(x) > 2000.f || fabsf(z) > 2000.f) return NO;  // map + lobby islands
+    if (y < -200.f || y > 500.f) return NO;                 // terrain/air/sky range
     // Exclude (0,0,0)-ish and pure unit vectors like (0,0,1)/(0,0,16)
     if (fabsf(x) < 2.f && fabsf(z) < 2.f) return NO;
     if (fabsf(y) < 1.f && fabsf(x) < 8.f && fabsf(z) < 8.f) return NO;
@@ -635,6 +637,22 @@ static void FFHexLine(FFMemory *mem, uint64_t addr, const char *tag, char *out, 
         n += snprintf(out + n, outSz - n, " %016llX", q[i]);
 }
 
+// Compact "interesting float" dump: every 4 bytes 0x10..0x1FC, printing
+// only finite non-zero values — lets us spot the position triplet offline
+// even when the validity filter rejects it (lobby origin, odd ranges…).
+static void FFFloatLine(FFMemory *mem, uint64_t addr, const char *tag, char *out, size_t outSz) {
+    int n = snprintf(out, outSz, "%s:", tag);
+    int shown = 0;
+    for (int off = 0x10; off <= 0x1FC && n < (int)outSz - 18; off += 4) {
+        float v = 0;
+        if (![mem read:addr + off to:&v size:4]) continue;
+        if (!isfinite(v) || fabsf(v) < 0.0001f || fabsf(v) > 1e7f) continue;
+        n += snprintf(out + n, outSz - n, " %X:%.1f", off, v);
+        shown++;
+    }
+    if (shown == 0) snprintf(out, outSz, "%s: (all zero/inf)", tag);
+}
+
 // ============================================================
 // CALIBRATE — wide-probe native Transform offsets for BOTH the
 // local player transform and the camera transform (same il2cpp
@@ -646,6 +664,13 @@ static void FFHexLine(FFMemory *mem, uint64_t addr, const char *tag, char *out, 
 // ============================================================
 - (void)calibrate {
     if (_camCalibrated) return;
+    // Retry every 5 s (lobby often has no in-world local position yet);
+    // full float dumps only on the first 2 attempts to keep the log clean.
+    CFAbsoluteTime nowT = CFAbsoluteTimeGetCurrent();
+    if (_lastCalibAt && nowT - _lastCalibAt < 5.0) return;
+    _lastCalibAt = nowT;
+    _calibAttempts++;
+    BOOL verbose = (_calibAttempts <= 2);
     FFMemory *mem = [FFMemory shared];
 
     int persisted = (int)[[NSUserDefaults standardUserDefaults] integerForKey:@"napo.posOff"];
@@ -690,6 +715,22 @@ static void FFHexLine(FFMemory *mem, uint64_t addr, const char *tag, char *out, 
             @"CALIB: local native ptr missing (m_CachedTransform=0x%llX)", lTr]];
         _camCalibrated = YES; _posOffset = 0;
         return;
+    }
+
+    [self log:[NSString stringWithFormat:
+        @"chain: Ltr=0x%llX Lnat=0x%llX Cnat=0x%llX (try %d)",
+        lTr, lNat, camNat, _calibAttempts]];
+
+    if (verbose) {
+        char fl[560];
+        FFFloatLine(mem, lTr, "LT flt", fl, sizeof(fl));
+        [self log:[NSString stringWithUTF8String:fl]];
+        FFFloatLine(mem, lNat, "L flt", fl, sizeof(fl));
+        [self log:[NSString stringWithUTF8String:fl]];
+        if (camNat) {
+            FFFloatLine(mem, camNat, "C flt", fl, sizeof(fl));
+            [self log:[NSString stringWithUTF8String:fl]];
+        }
     }
 
     // --- wide probe: every 4 bytes ---
@@ -754,7 +795,7 @@ static void FFHexLine(FFMemory *mem, uint64_t addr, const char *tag, char *out, 
         float dy = lV[i][1] - cV[i][1];
         float dz = lV[i][2] - cV[i][2];
         float d = sqrtf(dx * dx + dy * dy + dz * dz);
-        if (d < 2.f || d > 150.f) continue;
+        if (d < 2.f || d > 200.f) continue;
         if (d < bestD) {
             bestD = d;
             bestOff = FF_PROBE_START + i * FF_PROBE_STEP;
@@ -792,7 +833,12 @@ static void FFHexLine(FFMemory *mem, uint64_t addr, const char *tag, char *out, 
         _camCalibrated = YES;
         [self log:[NSString stringWithFormat:@"CALIB: using persisted posOff=0x%X (unverified)", persisted]];
     } else {
-        [self log:@"CALIB FAILED — see L hex/C hex above (retry next match)"];
+        if (_calibAttempts < 3) {
+            [self log:[NSString stringWithFormat:
+                @"CALIB FAILED (try %d/3) — retrying in 5 s", _calibAttempts]];
+            return;   // _camCalibrated stays NO → retry (lobby may lack positions)
+        }
+        [self log:@"CALIB FAILED (3 tries) — see L flt/C flt/chain lines above"];
         _camCalibrated = YES;
         _posOffset = 0;
     }
@@ -869,6 +915,8 @@ static void FFHexLine(FFMemory *mem, uint64_t addr, const char *tag, char *out, 
             _localPlayer = 0;
             _camCalibrated = NO;
             _posProbeLogged = NO;
+            _lastCalibAt = 0;
+            _calibAttempts = 0;
             _resolved = NO;   // re-run (fast: class/static/tdef all cached)
             if (![self resolve]) return players;
         }
@@ -972,17 +1020,42 @@ static void FFHexLine(FFMemory *mem, uint64_t addr, const char *tag, char *out, 
     // ============================================================
     FFConfig *cfg = [FFConfig shared];
     NSMutableArray<FFPlayer *> *final = [NSMutableArray array];
+    int skipDead = 0, skipName = 0, skipPos = 0, skipDist = 0;
+    int samples = 0;   // detailed skip reasons: max 2 per stats window
     for (FFPlayer *p in players) {
         // Dead / despawned → auto-remove from scan list (6r-a)
-        if (!p.alive) continue;
+        if (!p.alive) {
+            skipDead++;
+            if (samples < 2) { samples++;
+                [self log:[NSString stringWithFormat:
+                    @"skip dead: hp=%d max=%d name=%@ attr=0x%llX",
+                    p.hp, p.maxHp, p.name ?: @"(nil)", p.address]];
+            }
+            continue;
+        }
         // Not a real player: +0x498 failed IL2CPP string validation
-        if (p.name.length == 0 || p.name.length > 64) continue;
+        if (p.name.length == 0 || p.name.length > 64) {
+            skipName++;
+            if (samples < 2) { samples++;
+                [self log:[NSString stringWithFormat:
+                    @"skip name: '%@' len=%lu hp=%d",
+                    p.name ?: @"(nil)", (unsigned long)p.name.length, p.hp]];
+            }
+            continue;
+        }
 
         // World position via calibrated native-transform chain
         FFVector3 wp = [self readWorldPos:p.address];
-        if (!isfinite(wp.x) || !isfinite(wp.y) || !isfinite(wp.z)) continue;
-        if (fabsf(wp.x) > 1000.f || fabsf(wp.z) > 1000.f) continue;
-        if (fabsf(wp.x) < 0.01f && fabsf(wp.y) < 0.01f && fabsf(wp.z) < 0.01f) continue;
+        if (!isfinite(wp.x) || !isfinite(wp.y) || !isfinite(wp.z) ||
+            fabsf(wp.x) > 2000.f || fabsf(wp.z) > 2000.f ||
+            (fabsf(wp.x) < 0.01f && fabsf(wp.y) < 0.01f && fabsf(wp.z) < 0.01f)) {
+            skipPos++;
+            if (samples < 2) { samples++;
+                [self log:[NSString stringWithFormat:
+                    @"skip pos: (%.1f,%.1f,%.1f) off=0x%X", wp.x, wp.y, wp.z, _posOffset]];
+            }
+            continue;
+        }
         p.worldPos = wp;
         FFVector3 hp3 = wp; hp3.y = wp.y + 1.6f;
         FFVector3 cp3 = wp; cp3.y = wp.y + 1.15f;
@@ -994,7 +1067,10 @@ static void FFHexLine(FFMemory *mem, uint64_t addr, const char *tag, char *out, 
         float dy = wp.y - _localPos[1];
         float dz = wp.z - _localPos[2];
         p.distance = sqrtf(dx * dx + dy * dy + dz * dz);
-        if (cfg.espMaxDistance > 0 && p.distance > cfg.espMaxDistance) continue;
+        if (cfg.espMaxDistance > 0 && p.distance > cfg.espMaxDistance) {
+            skipDist++;
+            continue;
+        }
 
         // Teammate flag
         p.isTeammate = (_localTeam >= 0 && p.team == _localTeam);
@@ -1020,10 +1096,10 @@ static void FFHexLine(FFMemory *mem, uint64_t addr, const char *tag, char *out, 
     if (now - sLastStats > 3.0) {
         sLastStats = now;
         [self log:[NSString stringWithFormat:
-            @"→ %lu players alive+named / %lu entities | posOff=0x%X calib=%d dist≤%.0fm",
+            @"→ %lu alive+named / %lu entities (dead=%d name=%d pos=%d dist=%d) | off=0x%X calib=%d",
             (unsigned long)final.count, (unsigned long)players.count,
-            _posOffset, _camCalibrated,
-            [FFConfig shared].espMaxDistance]];
+            skipDead, skipName, skipPos, skipDist,
+            _posOffset, _camCalibrated]];
     }
     return final;
 }
