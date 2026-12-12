@@ -731,6 +731,19 @@ extern "C" void *memmem(const void *haystack, size_t haystackLen,
     return v;
 }
 
+// Best-effort runtime klass name (probe name ptr slots +0x10..+0x28).
+static NSString *FFKlassName(FFMemory *mem, uint64_t k) {
+    if (!k || k < 0x100000000ULL || k > 0x800000000ULL) return nil;
+    for (int off = 0x10; off <= 0x28; off += 8) {
+        uint64_t p = 0;
+        [mem read:k + (uint64_t)off to:&p size:8];
+        if (p < 0x100000000ULL || p > 0x800000000ULL) continue;
+        NSString *s = [mem readIL2CPPString:p];
+        if (s.length >= 1 && s.length <= 40) return s;
+    }
+    return nil;
+}
+
 // Walk runtime klass parent chain (parent ptr among +0x40..+0x58, v31
 // layout varies by build) — accept if any hop == the local Player klass.
 static BOOL FFIsSubclass(FFMemory *mem, uint64_t k, uint64_t base) {
@@ -887,7 +900,7 @@ static void FFFloatLine(FFMemory *mem, uint64_t addr, const char *tag, char *out
         for (int n = 0; n < _probeNatN; n++) {
             float f = 0;
             if (![mem read:_probeNats[n] + off to:&f size:4]) continue;
-            if (!isfinite(f) || fabsf(f) < 50.f || fabsf(f) > 20000.f) continue;
+            if (!isfinite(f) || fabsf(f) < 10.f || fabsf(f) > 20000.f) continue;
             worldN++;
             BOOL dup = NO;
             for (int s = 0; s < nSeen; s++)
@@ -912,22 +925,52 @@ static void FFFloatLine(FFMemory *mem, uint64_t addr, const char *tag, char *out
 
     if (bestOff > 0 && bestDistinct) {
         _posOffset = bestOff;
-        _posOffZ = (zOff > 0) ? zOff : bestOff;
-        // y: prefer 0x108 (observed height slot), verify range on any probe
-        _posOffY = 0;
-        int yCands[2] = {0x108, 0x10C};
-        for (int i = 0; i < 2 && !_posOffY; i++) {
-            for (int n = 0; n < _probeNatN; n++) {
-                float f = 0;
-                if ([mem read:_probeNats[n] + yCands[i] to:&f size:4] &&
-                    isfinite(f) && fabsf(f) >= 0.01f && fabsf(f) <= 500.f) {
-                    _posOffY = yCands[i];
-                    break;
+        // CONTIGUOUS layout first: (x, x+4, x+8) when any probe holds
+        // plausible y/z there (run73: D0/D4/D8 = 66.4/11.5/55.2).
+        int yC = 0, zC = 0;
+        for (int n = 0; n < _probeNatN; n++) {
+            float fy = 0, fz = 0;
+            if (!yC && [mem read:_probeNats[n] + bestOff + 4 to:&fy size:4] &&
+                isfinite(fy) && fabsf(fy) >= 0.01f && fabsf(fy) <= 500.f)
+                yC = bestOff + 4;
+            if (!zC && [mem read:_probeNats[n] + bestOff + 8 to:&fz size:4] &&
+                isfinite(fz) && fabsf(fz) >= 10.f && fabsf(fz) <= 20000.f)
+                zC = bestOff + 8;
+        }
+        if (yC && zC) {
+            _posOffY = yC;
+            _posOffZ = zC;
+        } else {
+            // SCATTERED fallback: separate z (2nd scalar) + y slot 0x108
+            _posOffZ = (zOff > 0) ? zOff : bestOff;
+            _posOffY = 0;
+            int yCands[2] = {0x108, 0x10C};
+            for (int i = 0; i < 2 && !_posOffY; i++) {
+                for (int n = 0; n < _probeNatN; n++) {
+                    float f = 0;
+                    if ([mem read:_probeNats[n] + yCands[i] to:&f size:4] &&
+                        isfinite(f) && fabsf(f) >= 0.01f && fabsf(f) <= 500.f) {
+                        _posOffY = yCands[i];
+                        break;
+                    }
                 }
             }
         }
-        if (lNat) {
-            // camera ≈ behind local (relative camera; no world triplet here)
+        // Camera world position: first valid triplet on camera native with
+        // y above ground (1..150). Observed C: 0x58=(-49.5,18.9,-11.9).
+        _camPos.x = 0; _camPos.y = 0; _camPos.z = 0;
+        if (camNat) {
+            for (int off = 0x10; off <= 0x1F4 && _camPos.y == 0.f; off += 4) {
+                float c[3];
+                if (![mem read:camNat + off to:c size:12]) continue;
+                if (FFValidTriplet(c[0], c[1], c[2]) &&
+                    c[1] >= 1.f && c[1] <= 150.f) {
+                    _camPos.x = c[0]; _camPos.y = c[1]; _camPos.z = c[2];
+                }
+            }
+        }
+        if (_camPos.y == 0.f && lNat) {
+            // fallback: behind local player
             float fx = 0, fz = 0;
             [mem read:lNat + _posOffset to:&fx size:4];
             [mem read:lNat + _posOffZ to:&fz size:4];
@@ -1073,6 +1116,7 @@ static void FFFloatLine(FFMemory *mem, uint64_t addr, const char *tag, char *out
     [self log:[NSString stringWithFormat:@"Reading %d entities from 0x%llX (%@)",
                 count, entries, isDictionary ? @"Dictionary" : @"List"]];
     _probeNatN = 0;   // refill each tick for calibrate
+    uint64_t backupNats[6]; int nBackup = 0;  // dict natives — merged AFTER players
 
     // ============================================================
     // PLAYER COLLECTION — multi-source (dump-verified JMAGGLCNGIG):
@@ -1127,19 +1171,19 @@ static void FFFloatLine(FFMemory *mem, uint64_t addr, const char *tag, char *out
                 uint64_t pl = 0;
                 [mem read:entries + (uint64_t)i * es + (es - 8) to:&pl size:8];
                 FFPUSH(cEnt, nEnt, 64, pl);
-                // Calibrate probe: ANY dict entity (loot/vehicles too) has
-                // m_CachedTransform — more natives → posOff works even when
-                // few players are nearby (interest-managed dict).
-                if (_probeNatN < 6 && pl >= 0x100000000ULL && pl <= 0x800000000ULL) {
+                // Stash dict-entity natives as BACKUP probes (loot etc.) —
+                // player natives get probe slots first (validation loop),
+                // then these fill the remainder.
+                if (nBackup < 6 && pl >= 0x100000000ULL && pl <= 0x800000000ULL) {
                     uint64_t tr = 0, nat = 0;
                     [mem read:pl + OFF_ENTITY_TRANSFORM to:&tr size:8];
                     if (tr >= 0x100000000ULL && tr <= 0x800000000ULL) {
                         [mem read:tr + OFF_MANAGED_CACHED_PTR to:&nat size:8];
                         if (nat >= 0x100000000ULL && nat <= 0x800000000ULL) {
                             BOOL dup = NO;
-                            for (int d = 0; d < _probeNatN; d++)
-                                if (_probeNats[d] == nat) { dup = YES; break; }
-                            if (!dup) _probeNats[_probeNatN++] = nat;
+                            for (int d = 0; d < nBackup; d++)
+                                if (backupNats[d] == nat) { dup = YES; break; }
+                            if (!dup) backupNats[nBackup++] = nat;
                         }
                     }
                 }
@@ -1250,12 +1294,22 @@ static void FFFloatLine(FFMemory *mem, uint64_t addr, const char *tag, char *out
     if (!_srcLogged && (nList + nEnt + nP148) > 0) {
         _srcLogged = YES;
         [self log:[NSString stringWithFormat:
-            @"psrc: L158=%d L160=%d L570=%d | nList=%d nEnt=%d nP148=%d add=%d klassFail=%d trFail=%d recy=%d noAttr=%d localInSrc=%d klass=0x%llX | raw158=0x%llX raw160=0x%llX raw570=0x%llX raw148=0x%llX | kfail=%llX %llX %llX %llX",
+            @"psrc: L158=%d L160=%d L570=%d | nList=%d nEnt=%d nP148=%d add=%d klassFail=%d trFail=%d recy=%d noAttr=%d localInSrc=%d klass=0x%llX | raw158=0x%llX raw160=0x%llX raw570=0x%llX raw148=0x%llX | kfail=%llX %llX %llX %llX | kfn=%@/%@",
             src158, src160, src570, nList, nEnt, nP148,
             added, klassFail, trFail, recycled, noAttr, localSeen, _playerKlass,
             rawL[0], rawL[1], rawL[2], rawD148,
             nkf > 0 ? kfail[0] : 0, nkf > 1 ? kfail[1] : 0,
-            nkf > 2 ? kfail[2] : 0, nkf > 3 ? kfail[3] : 0]];
+            nkf > 2 ? kfail[2] : 0, nkf > 3 ? kfail[3] : 0,
+            nkf > 0 ? (FFKlassName(mem, kfail[0]) ?: @"?") : @"-",
+            nkf > 1 ? (FFKlassName(mem, kfail[1]) ?: @"?") : @"-"]];
+    }
+
+    // Fill remaining probe slots with backup dict natives (players first)
+    for (int b = 0; b < nBackup && _probeNatN < 6; b++) {
+        BOOL dup = NO;
+        for (int d = 0; d < _probeNatN; d++)
+            if (_probeNats[d] == backupNats[b]) { dup = YES; break; }
+        if (!dup) _probeNats[_probeNatN++] = backupNats[b];
     }
 
     // Calibrate AFTER loops: needs _probeNats (multi-entity distinctness)
