@@ -8129,6 +8129,20 @@ static FFLadderCd *ffLadderCdFor(uint64_t ent) {
     FFVector3 wp = p.worldPos;
     float hh = FFBoneHeadHeightForPose(p.pose);
     float ch = FFBoneChestHeightForPose(p.pose);
+    // #281 — THE TABLE NO LONGER OVERWRITES A LIVE MEASUREMENT. The entry
+    // write below stamps the stance TABLE into headPos on every call; on a
+    // tick where every rung fails (throttled / chain dropout) the #192
+    // carry cannot help a RUNNING body (the cached head is >2 m from the
+    // new feet), so the table used to leak into headPos while headMeasAt
+    // was still fresh — the ESP box top then flickered between the real
+    // measured head and the table height ("Head pos van chua gan dinh").
+    // The previous measured point is saved here and restored at the bottom
+    // with its TRUE old timestamp, so every consumer still sees the honest
+    // age (a wrong serve is worse than no serve).
+    FFVector3 prevH281 = p.headPos, prevC281 = p.chestPos;
+    float prevHH281 = p.headHeight;
+    CFAbsoluteTime prevMeas281 = p.headMeasAt;
+    BOOL prevOK281 = p.headBoneOK;
     p.headHeight = hh;
     p.headBoneOK = NO;
     p.headPos   = (FFVector3){wp.x, wp.y + hh, wp.z};
@@ -8170,7 +8184,18 @@ static FFLadderCd *ffLadderCdFor(uint64_t ent) {
             static CFAbsoluteTime sRrAt[8] = {0};
             CFAbsoluteTime tRr = CFAbsoluteTimeGetCurrent();
             int slot = (int)(p.address & 7);
-            if (sRrEnt[slot] == p.address && (tRr - sRrAt[slot]) < 0.10)
+            // #281 — 10 Hz -> ~60 Hz per body. The 14:40 complaint: "Head
+            // pos van chua gan dinh va cap nhat nhanh gan bang cac chuyen
+            // dong that". The 0.10 s throttle made every non-locked head
+            // (ESP dot, box top, candidate picks) step at 10 Hz — half a
+            // metre behind a running body — while the aim's own rung 0
+            // already calls ffRealBoneFor at full rate for the locked
+            // target. The boneFK compose is a structured chain walk (the
+            // expensive rungs inside self-throttle), and the pump measured
+            // up=0.24 ms in the 14:40 log, so the per-body rate rides the
+            // frame now; the #192 carry below still covers a missed tick at
+            // pointer cost.
+            if (sRrEnt[slot] == p.address && (tRr - sRrAt[slot]) < 0.016)
                 tryReal = NO;
             else { sRrEnt[slot] = p.address; sRrAt[slot] = tRr; }
         }
@@ -8678,6 +8703,17 @@ static FFLadderCd *ffLadderCdFor(uint64_t ent) {
                 return YES;
             }
         }
+    }
+    // #281 — restore the last MEASURED point (true old timestamp) instead
+    // of leaving the entry's stance table in headPos. See the entry note.
+    if (prevMeas281 > 0 &&
+        (CFAbsoluteTimeGetCurrent() - prevMeas281) < 3.0) {
+        p.headPos    = prevH281;
+        p.chestPos   = prevC281;
+        p.headHeight = prevHH281;
+        p.headMeasAt = prevMeas281;
+        p.headBoneOK = prevOK281;
+        return YES;
     }
     return NO;
 }

@@ -1421,3 +1421,46 @@ Log 279 xác nhận sửa 279 phần nào: fire đọc được trong trận (fb
 2. **Aim chết trên địch rig tĩnh — lần này do cổng chứng minh thuật toán** — log: `boneFK e=0x1509DE000 hasMeas=0 … c0=(601.43,1.82,218.98)dy1.25 ad0.00 a0/m0 … P1 sN99` — compose đầu của enemy rig tĩnh HOÀN HẢO (sN99 = 99 tick riêng biệt, hai đường node c0/c1 khớp 0.00 m, ad=0.00 = neo đúng chân entity, dy=1.25 trong dải) nhưng Tier B đòi `algoProven = sFkProofN >= 2` — phiên này chỉ có 1 entity có đầu đo THẬT (chính người chơi local, đo mỗi tick qua +0x710>+0x104, compose của chính nó khớp a99/m99 → P1) → chặn → `aim(245): NO measured head … hold[none]=247` trong khi người dùng scope ngay enemy đó ở cự ly 3 m. Sửa: `>= 2` → `>= 1` — người chơi local LUÔN được đo trong mọi phiên nên ≥1 = "thuật toán đã được kiểm chứng bằng một đầu đo thật trên thiết bị, phiên này". Mọi cổng per-entity giữ nguyên (structN≥3, crossOK≤0.25 m, dải đầu, ad neo chân, khối mâu thuẫn). Tọa độ vẫn là compose từ dữ liệu xương thật của CHÍNH entity đó — đúng lệnh "chỉ ghép toán từ số liệu đo thật".
 
 Bất biến giữ nguyên: không tọa độ bịa, cột kiểm tra nguyên, Tier B không vào tracker/cache ngoài đường đã duyệt, không velocity-lead (#250), engage chỉ khi bắn/scope, cổng ring + hysteresis nguyên, FOV không đổi, filter cảm ứng nguyên.
+
+## Build 281 (2026-12-24) — 3 complaint fixes from the build-280 real-match log
+
+User's complaints (after installing 280): "Head pos vẫn chưa gắn dính và cập nhật
+nhanh gần bằng các chuyển động thật cũng như khi địch ở xa aim khó bắn trúng đầu
+nhất là khi địch chạy, aim bot vẫn có gì đó lỗi khi dùng aim bắn cận chiến aim cứ
+bị hụt khó vào đầu tâm cứ rung rung".
+
+Root causes found in the build-280 log [14:40:31–14:41:58] and fixed:
+
+1. **ROTDIR channel poisoned by a garbage camera eye** (the big one). The
+   engine integrates OFF_PLAYER_ROTATE_DIR every tick, and it was fed
+   `dir = normalize(tgt − aimSrc)` — computed from the camera-read EYE. In
+   the log the camPos read had re-probed onto the wrong object (`lock …
+   eye=[-25.1,9.9,35.7]` vs `viewDiag … eye=(23,10,25)` — 50 m apart), so
+   every tick wrote a rotate-direction pointing the wrong way while the quat
+   channel pulled back → "tâm cứ rung rung / aim cứ bị hụt". Scoped stayed
+   clean (div=0, camera follows the quat there) while hip fire shook —
+   exactly matching the log. Fix: write the FORWARD of the quat we actually
+   wrote (same quat→forward math as _eyeFwd, proven by the div=0 agreement)
+   — both channels now consistent with the VP projection the residual came
+   from, correct even when the eye read is garbage.
+2. **Far-from-body gate killed VP-valid steering.** When the camPos read was
+   far from the live body the gate returned "aim gated" — even with a valid
+   VP matrix (vpOK=1 stale=0) the whole steer is computed from. Fix: a live
+   VP is a bad READ, not a spectate — pivot on the live body and keep the
+   loop running.
+3. **Close-combat jitter ("tâm rung rung", "khó vào đầu").** The snap radius
+   was a fixed ~3.8 px and even inside it the loop kept writing the tiny
+   residual every tick; in close combat the head projects 20–150 px tall and
+   the measured head bobs a few px per tick while running → full-gain servo
+   chasing that bob = the rung. Fixes (real measured geometry only):
+   (a) snap radius = max(old snapPx, 0.45 × the head's own projected pixel
+   height, cap 48 px) and the pin is now REAL — zero writes while inside,
+   exit hysteresis 1.5×; (b) proportional gain = clamp(residAng/headAng,
+   0.30, 1.50) — gentle close (no overshoot/ring), strong far (catches
+   runners).
+4. **Head glued + fast.** Pump bone-rung throttle 0.10 s → 0.016 s per body
+   (~60 Hz) so ESP dots/box tops/non-locked heads track runners per frame
+   ("cập nhật nhanh gần bằng chuyển động thật"); and refreshHeadFor no longer
+   leaks the stance TABLE into headPos when a rung fails (the previous
+   measured point is restored with its TRUE old timestamp — every consumer
+   still sees the honest age).

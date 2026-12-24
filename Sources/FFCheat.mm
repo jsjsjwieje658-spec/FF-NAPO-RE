@@ -2307,10 +2307,20 @@ static FFMeasSlot *sMeasFind(uint64_t ent) {
             // MOVING far camera is a real spectate.
             BOOL camFrozenFar = (!camJunk && !camMoves && dcb > 8.0f &&
                                  !bodyFrozen && lp.hp > 0);
+            // #281 — A LIVE VP IS NEVER A REASON TO STOP STEERING. The
+            // 14:40 session had the camPos read land on the wrong object
+            // and this gate returned "aim gated" — while the VP matrix was
+            // VALID (vpOK=1 stale=0) and the whole steer (tScr, the cur
+            // anchor from viewForward, the quat + rotdir writes) is computed
+            // FROM that VP. A far camera READ against a live VP is a bad
+            // read, not a spectate: pivot on the live body and keep the
+            // loop running.
+            BOOL vpGood281 = ([reader vpOK] && ![reader vpIsStale]);
             if (!camJunk && !bodyFrozen && dcb > 8.0f && (farHard ||
                 (sFarSince > 0 && (nowT - sFarSince) > 0.35))) {
-                if (camFrozenFar) {
-                    [reader forceCameraReprobe];  // calibrate re-runs next refresh
+                if (camFrozenFar || vpGood281) {
+                    if (camFrozenFar)
+                        [reader forceCameraReprobe];  // calibrate re-runs next refresh
                     if (nowT - sPivotLog > 3.0) {
                         sPivotLog = nowT;
                         void (^hp4)(NSString *) = reader.logHandler;
@@ -2620,7 +2630,7 @@ static FFMeasSlot *sMeasFind(uint64_t ent) {
         // accurate; it is now used exactly as read. sFocK + the aimFoc
         // log line are REMOVED ("xoá bỏ code logic thừa").
         float focalUseX = focalX, focalUseY = focalY;
-        BOOL snapFlag278 = NO, dampFlag278 = NO;   // #278 telemetry
+        BOOL snapFlag278 = NO, dampFlag278 = NO, pinSkip281 = NO;   // #278/#281 telemetry
         if (haveScreen && haveFocal) {
             // ============================================================
             // #278 — THE CROSSHAIR MOVEMENT, REWRITTEN. The desired step
@@ -2648,18 +2658,81 @@ static FFMeasSlot *sMeasFind(uint64_t ent) {
             // ============================================================
             float rx = (float)tScr.x - (float)screenCenter.x;
             float ry = (float)tScr.y - (float)screenCenter.y;
+            float residPx281 = sqrtf(rx * rx + ry * ry);
             float desYaw = atanf(rx / MAX(focalUseX, 1.f)) * (float)sSignYaw;
             float desPit = atanf(ry / MAX(focalUseY, 1.f)) * (float)sSignPitch;
             float desMag = sqrtf(desYaw * desYaw + desPit * desPit);
+            // ============================================================
+            // #281 — THE SNAP RADIUS IS THE HEAD'S OWN SIZE, AND THE PIN IS
+            // A REAL PIN. The 14:40 complaint — "ban can chien aim cu bi
+            // hut kho vao dau tam cu rung rung" — came straight out of this
+            // block: the old snap was a FIXED ~3.8 px (snapDeg) and even
+            // inside it the loop KEPT WRITING the tiny residual every tick.
+            // In close combat the head projects 20-150 px tall and the
+            // measured head itself bobs a few px per tick while running — a
+            // full-gain servo chasing that bob IS the rung. Two changes,
+            // both from real measured geometry (head height, distance,
+            // focal — nothing invented):
+            //   (a) snapPx scales with the head's projected height: within
+            //       45 % of the head's OWN pixel size the crosshair is ON
+            //       the head — the loop PINS: no write at all this tick
+            //       (the old "pin" still wrote every tick). Hysteresis 1.5x
+            //       so the pin cannot flicker; capped at 48 px so a garbage
+            //       close projection cannot freeze the aim.
+            //   (b) the commanded step is PROPORTIONAL to the residual
+            //       measured in head-widths: clamp(resid/headAng, 0.30,
+            //       1.50). Close in (residual inside ~1 head width) the loop
+            //       steps gently — no overshoot, no ring; far out it
+            //       commands up to 1.5x — enough to catch a runner instead
+            //       of trailing forever.
+            // ============================================================
+            float headAng281 = 0.f;   // the head's own angular height (rad)
+            {
+                float dHead = sqrtf((tgt.x - aimSrc.x) * (tgt.x - aimSrc.x) +
+                                    (tgt.y - aimSrc.y) * (tgt.y - aimSrc.y) +
+                                    (tgt.z - aimSrc.z) * (tgt.z - aimSrc.z));
+                float hM = best.headHeight;
+                if (!(hM > 0.25f) || !(hM < 2.4f)) hM = 1.62f;  // measured, or standing fallback
+                if (dHead > 0.4f) headAng281 = hM / dHead;
+                if (headAng281 > 0.6f) headAng281 = 0.6f;
+            }
+            float snapPx278 = (focalUseY > 1.f)
+                ? focalUseY * tanf(snapDeg * 3.14159265f / 180.f) : 3.f;
+            {
+                float headPx281 = headAng281 * MAX(focalUseY, 1.f);
+                float snapByHead = 0.45f * headPx281;
+                if (snapByHead > 48.f) snapByHead = 48.f;
+                if (snapByHead > snapPx278) snapPx278 = snapByHead;
+            }
+            static BOOL sPinned281 = NO;
+            static uint64_t sPinnedAddr281 = 0;
+            if (sPinnedAddr281 != best.address) {   // target change = fresh pin state
+                sPinned281 = NO; sPinnedAddr281 = best.address;
+            }
+            BOOL inSnap278;
+            if (sPinned281) {
+                inSnap278 = residPx281 <= snapPx278 * 1.5f;   // exit hysteresis
+                if (!inSnap278) sPinned281 = NO;
+            } else {
+                inSnap278 = residPx281 <= snapPx278;
+                if (inSnap278) sPinned281 = YES;
+            }
+            snapFlag278 = inSnap278;
+            if (!inSnap278) {
+                float residAng281 = atanf(residPx281 / MAX(focalUseY, 1.f));
+                float g281 = 1.f;
+                if (headAng281 > 1e-4f) {
+                    g281 = residAng281 / headAng281;
+                    if (g281 < 0.30f) g281 = 0.30f;
+                    if (g281 > 1.50f) g281 = 1.50f;
+                }
+                desYaw *= g281; desPit *= g281; desMag *= g281;
+            }
             if (desMag > maxStepRad && desMag > 1e-6f) {
                 float k278 = maxStepRad / desMag;
                 desYaw *= k278; desPit *= k278;
             }
-            residRad278 = atanf(sqrtf(rx * rx + ry * ry) / MAX(focalUseY, 1.f));
-            float snapPx278 = (focalUseY > 1.f)
-                ? focalUseY * tanf(snapDeg * 3.14159265f / 180.f) : 3.f;
-            BOOL inSnap278 = (rx * rx + ry * ry) <= snapPx278 * snapPx278;
-            snapFlag278 = inSnap278;
+            residRad278 = atanf(residPx281 / MAX(focalUseY, 1.f));
             static float sStepYaw = 0.f, sStepPit = 0.f;
             static CFAbsoluteTime sStepAt = 0;
             float dtS = (float)(nowT - sStepAt);
@@ -2680,6 +2753,7 @@ static FFMeasSlot *sMeasFind(uint64_t ent) {
                 // and reset the shaper at the pin (no stale ramp).
                 stepYaw = desYaw; stepPit = desPit;
                 sStepYaw = 0.f; sStepPit = 0.f;
+                pinSkip281 = YES;   // #281 — a real pin: zero writes while ON the head
             } else {
                 float ay = maxAccel, ap = maxAccel;
                 if (desYaw * sStepYaw < 0.f) ay *= 2.f;   // reversal: faster
@@ -2768,6 +2842,11 @@ static FFMeasSlot *sMeasFind(uint64_t ent) {
                 fabsf(rbSkip[3] - q[3]) < 5e-3f;
             if (!canSkip) sAimStuck = NO;
         }
+        // #281 — TRUE PIN: the crosshair is inside the head's own
+        // projected pixel size (snapPx278 above). Write NOTHING this tick —
+        // no quat, no rotdir, no counter bump — so the pinned view is rock
+        // steady instead of micro-stepping every tick ("tam rung rung").
+        if (!canSkip && pinSkip281) canSkip = YES;
         // #230 — CENTER HOLD: converged (< 2.5 px), still target (lead
         // < 0.5 m/s) and the last write survived read-back → do NOT
         // rewrite this tick. Re-writing a near-identical quat against a
@@ -2883,7 +2962,31 @@ static FFMeasSlot *sMeasFind(uint64_t ent) {
             int wroteRotDir = 0, wroteCnt = 0;
             if (cfg.aimRotateDirFallback) {
                 uint64_t rdAddr = lp.address + OFF_PLAYER_ROTATE_DIR;
-                float rd[3] = {dir.x, dir.y, dir.z};
+                // #281 — THE ROTDIR CHANNEL IS THE ONE THE ENGINE ACTUALLY
+                // INTEGRATES (see above), and it was being fed `dir` =
+                // normalize(tgt - aimSrc) — computed FROM the camera-read
+                // eye. The 14:40 match had that eye land on the wrong
+                // object (`lock ... eye=[-25.1,9.9,35.7]` vs `viewDiag ...
+                // eye=(23,10,25)` — 50 m apart, the camPos read had
+                // re-probed onto garbage), so EVERY tick wrote a rotate-
+                // direction pointing the wrong way: the engine yanked the
+                // view along it while the quat channel pulled back — that
+                // is the "tam cu rung rung / aim cu bi hut" of close combat,
+                // and why scoped (camera follows the QUAT there, div=0)
+                // stayed clean while hip fire shook. The quat we write was
+                // composed from the LIVE screen residual and the VP forward
+                // (camYawPitchYaw IS viewForward) — its own forward IS the
+                // direction we are commanding. Writing that keeps both
+                // channels consistent with the projection the residual came
+                // from: correct even when the eye read is garbage. Same
+                // quat->forward math as _eyeFwd in FFGameReader.
+                float rqx = q[0], rqy = q[1], rqz = q[2], rqw = q[3];
+                float rd[3] = {
+                    2.f * (rqw * rqy + rqx * rqz),
+                    2.f * (rqy * rqz - rqw * rqx),
+                    1.f - 2.f * (rqx * rqx + rqy * rqy) };
+                float rl2 = sqrtf(rd[0] * rd[0] + rd[1] * rd[1] + rd[2] * rd[2]);
+                if (rl2 > 1e-3f) { rd[0] /= rl2; rd[1] /= rl2; rd[2] /= rl2; }
                 if ([mem write:rdAddr from:rd size:12]) wroteRotDir = 1;
             }
             if (cfg.aimBumpCount) {
