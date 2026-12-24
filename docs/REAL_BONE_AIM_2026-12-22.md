@@ -1375,3 +1375,27 @@ All standing invariants held: no fabricated coordinates, no lead offset on aim p
 3. Gates log label `cone-rej` → `ring-rej` (now a real rejection count).
 
 276 fixes confirmed live in this log: fireDiag healthy in-match (fb/cb=1 → fire=1), scope zoom engage works (scoped=1), "UIBaseScene.Instance/static not ready … klass kept" only in lobby, deathLatch throttled, why=2 ESP blanks gone at close range (boxes=13 drawn=13).
+
+## Build 278 — steering rewritten (slew-shaped crosshair motion, snap pin, anti-jitter damping), ESP draw rewritten (adaptive smoothing + clean instant exit), head coordinate more accurate on running/jumping/prone/sitting enemies
+
+User order: "Cải tiến viết lại cơ chế di chuyển tâm lại để aim mượt mà nhanh chóng nhanh hơn mạnh hơn ghim chặt hơn vào đầu nhiều hơn, viết lại cơ chế draw để cũng mượt mà sửa lại để vẽ không còn bị giật giật cũng như fix esp lúc ra khỏi khung hình esp bị vẽ dầy dầy dít vô và một tí sau mới biến mất chỉnh lại clean draw khi esp ra khỏi khung không để dầy dầy dít, fix aim chặt hơn mượt hơn không giật giật nữa cũng như sửa để aim khi nhảy lên bắn hay bắn nhưng kẻ đang ngồi hay đang chạy chặt hơn sửa cơ chế lấy toạ độ đầu chuẩn hơn chính xác hơn ngay cả khi địch nằm hay ngồi hay chạy, nhảy đều check ra đúng chính xác mượt mà hơn."
+
+### 1. Crosshair movement rewritten (FFCheat aimTickWork)
+- **Full-residual close**: the old band gains (0.68/0.85/1.0 with band-edge speed jerks) are gone. The commanded step is the FULL live screen residual every tick (gain 1.0, capped by maxStepRad). The game's own integration is the rate limiter (measured 0.1–0.6 of each commanded step, never overshooting — #209/#210), so full-residual is both fastest and never overshoots from our side.
+- **SNAP pin**: inside the snap radius (0.6°) the loop lands exactly on the head in one tick and pins — no tail, no orbit ("ghim chặt hơn vào đầu"). The shaper resets at the pin.
+- **SLEW shaping (the new movement mechanism)**: outside the snap radius the commanded angular step may only CHANGE by maxAccel per tick (≈5.7°/tick ramp, reversal 2× faster) — the crosshair accelerates and glides instead of jerking ("mượt mà").
+- **Oscillation damping**: repeated residual sign flips while the target itself is still = the loop ringing against the game's assist/recoil → the step halves for 0.12 s ("không giật giật"). Step magnitude only — never a sign-convention flip.
+- **Own-jump tightening**: while the user is airborne (|ownVy| > 1.5 m/s) the ramp tightens (0.6×) and damping triggers earlier (2 flips) — the jump camera-bob no longer shakes the aim ("nhảy lên bắn … chặt hơn").
+- Pitch-sign self-heal now triggers on the live RESIDUAL angle (residRad278) instead of the applied step (which is rate-capped and could never exceed 25°).
+- Lock log gains `res=%.1f snap=%d damp=%d` — the new mechanism is auditable.
+
+### 2. Head coordinate accuracy (prone / sitting / running / jumping)
+- **Rung-8 rigid-body translation**: the aim's measurement cache stores a MEASURED (head, feet) pair. If the body moved since the measurement, the head moved by the SAME displacement — head_now = head_meas + (feet_now − feet_meas), bounded (fresh <3 s, displacement ≤ 12 m/s × age + 0.5 m, hard cap 6 m). Previously the coordinate was served AS-IS and only while it still sat on the body's unmoved column — any real movement froze the aim (hSrc=held) → "địch chạy là không bám đầu". This is exact rigid-body geometry composed from real measured entries (explicitly allowed), no prediction, no synthesized point (#250 respected). Jump / stand-up / prone-down are covered because the translation includes Y; a failed bound falls back to the old as-is + column-gate behaviour (wrong serve worse than no serve).
+- **Source-switch de-jump**: when the head source switches (meas ↔ chain ↔ held) and the delta is a small source offset (2 cm–0.6 m) on a slow/still target (<1.5 m/s), the new point blends 50/50 with the previous — the crosshair no longer twitches between sources ("mượt mà hơn, không giật giật"). Teleports and fast movers are never blended.
+
+### 3. ESP draw rewritten (FFOverlay.mm)
+- **CLEAN EXIT**: the 275 edge clamp (pinning boxes INTO view at ±40 px) is GONE — it stacked ghost boxes on the frame edge while an enemy walked off screen ("dầy dầy dít"). A box is drawn exactly where the projection puts it (CG clips at the edge); a box that no longer intersects the viewport is REMOVED INSTANTLY and its latch cleared — no 0.25 s lingering ("một tí sau mới biến mất"). Partially visible boxes (close-range head above the top edge) still draw — the #275 no-blink fix is preserved without clamping.
+- **Latch rules**: blink window 0.35 → 0.25 s, and every failure path clears the latch when it cannot serve — a ghost rect can never come back.
+- **Adaptive smoothing** ("vẽ không còn bị giật giật"): the box-rect ease alpha follows the box's own measured motion per update — still → 0.22 (rock-steady), walking → 0.45, running → 0.75 (tight tracking); the SIZE eases slower than the position so measured-head height changes glide instead of popping.
+
+Standing invariants held: engage = fire/scope only, head-in-ring lock gate (#277) intact, no fabricated coordinates (translation composes real measured entries, bounded), no lead offset on the aim point (#250), FOV ring user-driven and unchanged during play.

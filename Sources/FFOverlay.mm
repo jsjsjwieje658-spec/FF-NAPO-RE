@@ -193,9 +193,17 @@ static FFESPLatch *FFESPLatchFor(uint64_t ad, BOOL create) {
 }
 static BOOL FFESPBoxLatchTake(uint64_t ad, CFAbsoluteTime now, FFESPBox *out) {
     FFESPLatch *l = FFESPLatchFor(ad, NO);
-    if (!l || l->ad != ad || (now - l->at) > 0.35) return NO;
+    // #278 — blink window 0.35 → 0.25 s: the latch exists for a PROJECTION
+    // HICCUP on a visible enemy, not to keep a box alive after it left.
+    if (!l || l->ad != ad || (now - l->at) > 0.25) return NO;
     *out = l->b;
     return YES;
+}
+// #278 — instant removal: a box that left the frame is dropped AND its
+// latch entry cleared, so nothing can serve a ghost rect afterwards.
+static void FFESPBoxLatchClear(uint64_t ad) {
+    FFESPLatch *l = FFESPLatchFor(ad, NO);
+    if (l && l->ad == ad) { l->ad = 0; l->at = 0; }
 }
 static void FFESPBoxLatchPut(uint64_t ad, FFESPBox b, CFAbsoluteTime now) {
     FFESPLatch *l = FFESPLatchFor(ad, YES);
@@ -209,11 +217,22 @@ static void FFESPBoxSmooth(uint64_t ad, FFESPBox *b, CFAbsoluteTime now) {
     float ncx = b->x + b->width * 0.5f, ncy = b->y + b->height * 0.5f;
     float jx = ncx - ocx, jy = ncy - ocy;
     if (jx * jx + jy * jy > 140.f * 140.f) return;   // teleport → snap
-    const float a = 0.5f;
-    b->x = l->b.x + (b->x - l->b.x) * a;
-    b->y = l->b.y + (b->y - l->b.y) * a;
-    b->width = l->b.width + (b->width - l->b.width) * a;
-    b->height = l->b.height + (b->height - l->b.height) * a;
+    // #278 — ADAPTIVE SMOOTHING (user: "vẽ không còn bị giật giật").
+    // A fixed 0.5 alpha either let a standing box shimmer (the projection
+    // jitters a pixel or two every frame) or lagged a running one. The
+    // alpha now follows the box's own MEASURED motion per update: still →
+    // heavy damping (rock-steady box), walking → balanced, fast → tight
+    // tracking. The SIZE eases more slowly than the position so a
+    // measured-head box height change glides instead of popping.
+    float step = sqrtf(jx * jx + jy * jy);
+    float aPos, aSize;
+    if (step < 1.0f)      { aPos = 0.22f; aSize = 0.18f; }   // still: steady
+    else if (step < 4.0f) { aPos = 0.45f; aSize = 0.30f; }   // walking
+    else                  { aPos = 0.75f; aSize = 0.45f; }   // running: tight
+    b->x = l->b.x + (b->x - l->b.x) * aPos;
+    b->y = l->b.y + (b->y - l->b.y) * aPos;
+    b->width = l->b.width + (b->width - l->b.width) * aSize;
+    b->height = l->b.height + (b->height - l->b.height) * aSize;
 }
 
 @implementation FFESPView {
@@ -713,10 +732,11 @@ CGPoint FFESPHipProject(FFGameReader *reader, FFVector3 w,
             top.y += topH;
             CGPoint h = FFESPProject(reader, top, VW, VH);
             FFESPBox bLat;
-            // #275 — NO BLINK: a projection hiccup keeps the last good box
-            // for 0.35 s instead of dropping it (the 22:34 log flaps
-            // ESP boxes=0↔1 with oob=1/nFinite=1 while the enemy stands right
-            // in front of the camera). A fully off-screen box is still dropped.
+            // #278 — a projection hiccup (behind the camera / torn read)
+            // keeps the last good box for 0.25 s — but the moment the
+            // latch can no longer serve it, the entry is CLEARED so no
+            // ghost rect can come back (user: "lúc ra khỏi khung hình …
+            // một tí sau mới biến mất" — gone means gone).
             BOOL projBad = !isfinite(h.x) || !isfinite(h.y) ||
                            !isfinite(f.x) || !isfinite(f.y);
             if (projBad) {
@@ -725,6 +745,7 @@ CGPoint FFESPHipProject(FFGameReader *reader, FFVector3 w,
                     [boxP addObject:p];
                     espGrace++;
                 } else {
+                    FFESPBoxLatchClear(p.address);
                     espNonFinite++;
                 }
                 continue;
@@ -744,32 +765,33 @@ CGPoint FFESPHipProject(FFGameReader *reader, FFVector3 w,
                     [boxP addObject:p];
                     espGrace++;
                 } else {
+                    FFESPBoxLatchClear(p.address);
                     espTiny++;
                 }
                 continue;
             }
             if (bw > 300) bw = 300;
-            // #275 — EDGE CLAMP (was: reject once the head left the screen
-            // by 100 px — at close range the box top sits above the screen
-            // and the WHOLE box blinked out). A box that still touches the
-            // screen is nudged into view; only a fully off-screen box is
-            // dropped.
+            // #278 — CLEAN EXIT (user: "fix esp lúc ra khỏi khung hình …
+            // chỉnh lại clean draw khi esp ra khỏi khung không để dầy dầy
+            // dít"). The box is drawn exactly where the projection puts it
+            // (CoreGraphics clips at the screen edge — the old 40 px EDGE
+            // CLAMP that pinned boxes INTO view is gone; it is exactly what
+            // stacked ghost boxes on the frame edge while an enemy walked
+            // off screen). A box that no longer intersects the viewport at
+            // all is REMOVED INSTANTLY and its latch cleared — no 0.25 s
+            // lingering, no "một tí sau mới biến mất". A partially visible
+            // box (a close-range enemy whose head projects above the top
+            // edge) still intersects the screen and still draws — so the
+            // #275 close-range no-blink fix is preserved without the
+            // clamping.
             float bx0 = (float)h.x - bw * 0.5f;
             float by0 = (float)h.y;
-            if (bx0 > VW + 40 || bx0 + bw < -40 || by0 > VH + 40 || by0 + bh < -40) {
-                if (FFESPBoxLatchTake(p.address, tUp0, &bLat)) {
-                    [_scratch append:bLat];
-                    [boxP addObject:p];
-                    espGrace++;
-                } else {
-                    espOob++;
-                }
+            BOOL intersects = !(bx0 > VW || bx0 + bw < 0 || by0 > VH || by0 + bh < 0);
+            if (!intersects) {
+                FFESPBoxLatchClear(p.address);
+                espOob++;
                 continue;
             }
-            if (bx0 < -40.f) bx0 = -40.f;
-            if (by0 < -40.f) by0 = -40.f;
-            if (bx0 > VW + 40.f - bw) bx0 = VW + 40.f - bw;
-            if (by0 > VH + 40.f - bh) by0 = VH + 40.f - bh;
             espDrawn++;
             if (!dead && p.knocked) espProne++;
 

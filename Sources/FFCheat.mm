@@ -1218,17 +1218,59 @@ static FFMeasSlot *sMeasFind(uint64_t ent) {
                             // rungs — funnels through ffHeadObserve).
                             FFVector3 hh8; CFAbsoluteTime at8 = 0;
                             BOOL has8 = NO;
+                            BOOL fromMs8 = NO;   // #278
                             if (ms8 && ms8->at > at8) {
                                 hh8 = ms8->head; at8 = ms8->at; has8 = YES;
+                                fromMs8 = YES;
                             }
                             if (hasL) {
                                 CFAbsoluteTime la8 = nowT - (CFAbsoluteTime)lg8;
-                                if (la8 > at8) { hh8 = lh8; at8 = la8; has8 = YES; }
+                                if (la8 > at8) { hh8 = lh8; at8 = la8; has8 = YES; fromMs8 = NO; }
                             }
                             float age8 = has8 ? (float)(nowT - at8) : 99.f;
                             float d8 = hh8.y - wp.y;
                             float l8 = sqrtf((hh8.x - wp.x) * (hh8.x - wp.x) +
                                              (hh8.z - wp.z) * (hh8.z - wp.z));
+                            // #278 — RIGID-BODY TRANSLATION (user: "lấy toạ
+                            // độ đầu chuẩn hơn chính xác hơn ngay cả khi địch
+                            // nằm hay ngồi hay chạy, nhảy"). The cache entry
+                            // is a MEASURED (head, feet) pair. If the body
+                            // has moved since that measurement, the head has
+                            // moved by the SAME displacement — head_now =
+                            // head_meas + (feet_now − feet_meas) is exact
+                            // rigid-body geometry composed from real measured
+                            // entries (no prediction into the future, no
+                            // synthesized point — #250 stands). This is what
+                            // kept the aim TRAILING a running enemy: the old
+                            // path served the coordinate only while it still
+                            // sat on the body's unmoved column, so any real
+                            // movement froze the aim (hSrc=held) — "địch
+                            // chạy là không bám đầu". Bounded so a recycled
+                            // or teleported entity can never inherit the
+                            // point: fresh measurement (<3 s) and a
+                            // displacement a body can really have made
+                            // (≤ 12 m/s × age + 0.5 m, hard cap 6 m). The
+                            // translated point sits exactly on the live
+                            // column by construction and dy keeps the
+                            // MEASURED head-over-feet height, so jump /
+                            // stand-up / prone-down are covered too. A
+                            // failed bound falls back to the old as-is +
+                            // column-gate behaviour (wrong serve is worse
+                            // than no serve).
+                            if (has8 && fromMs8 && age8 < 3.0f) {
+                                float fdx = wp.x - ms8->feet.x;
+                                float fdy = wp.y - ms8->feet.y;
+                                float fdz = wp.z - ms8->feet.z;
+                                float fd = sqrtf(fdx * fdx + fdy * fdy + fdz * fdz);
+                                float fdMax = 12.f * age8 + 0.5f;
+                                if (fdMax > 6.f) fdMax = 6.f;
+                                if (fd > 0.05f && fd <= fdMax) {
+                                    hh8.x += fdx; hh8.y += fdy; hh8.z += fdz;
+                                    d8 = hh8.y - wp.y;
+                                    l8 = sqrtf((hh8.x - wp.x) * (hh8.x - wp.x) +
+                                               (hh8.z - wp.z) * (hh8.z - wp.z));
+                                }
+                            }
                             // Serving the COORDINATE AS-IS, validated by
                             // the body's own column: if the body moved
                             // since the measurement the coordinate falls
@@ -1511,6 +1553,40 @@ static FFMeasSlot *sMeasFind(uint64_t ent) {
         // head exists for the target, the ladder above HOLDS (writes
         // nothing) — never a chest, never a constant, never a column.
         FFVector3 tgt = best.headPos;
+        // #278 — SOURCE-SWITCH DE-JUMP (user: "mượt mà hơn, không giật
+        // giật"). The ladder's rungs sit a few centimetres apart, and a
+        // tick where the source switches (meas ↔ chain ↔ held) moved the
+        // aim point by that offset in one frame — a visible crosshair
+        // twitch on a standing target. When the source changed AND the
+        // target is not moving fast (<1.5 m/s) AND the delta is a small
+        // source offset (2 cm–0.6 m), the new point is blended 50/50 with
+        // the previous one. Bigger changes keep their old behaviour (the
+        // jump guard owns teleports) and a running target is never
+        // blended (no added lag on movers).
+        {
+            static uint64_t sApEnt278 = 0;
+            static FFVector3 sAp278 = {0.f, 0.f, 0.f};
+            static CFAbsoluteTime sApAt278 = 0;
+            static int sApSrc278 = -1;
+            BOOL srcSwitched278 = (sTrkSrc != sApSrc278);
+            if (sApEnt278 == best.address && srcSwitched278 &&
+                (nowT - sApAt278) < 0.15) {
+                float ax278 = tgt.x - sAp278.x;
+                float ay278 = tgt.y - sAp278.y;
+                float az278 = tgt.z - sAp278.z;
+                float ad278 = sqrtf(ax278 * ax278 + ay278 * ay278 + az278 * az278);
+                float spdAp278 = sqrtf(sLeadLastA[0] * sLeadLastA[0] +
+                                       sLeadLastA[1] * sLeadLastA[1] +
+                                       sLeadLastA[2] * sLeadLastA[2]);
+                if (ad278 > 0.02f && ad278 < 0.6f && spdAp278 < 1.5f) {
+                    tgt.x = sAp278.x + (tgt.x - sAp278.x) * 0.5f;
+                    tgt.y = sAp278.y + (tgt.y - sAp278.y) * 0.5f;
+                    tgt.z = sAp278.z + (tgt.z - sAp278.z) * 0.5f;
+                }
+            }
+            sApEnt278 = best.address; sAp278 = tgt; sApAt278 = nowT;
+            sApSrc278 = sTrkSrc;
+        }
         // ab == 0 / 3 → headPos (chestPos is the neck when the head bone
         // is unavailable, so aimBone 3 degrades gracefully).
 
@@ -1787,82 +1863,27 @@ static FFMeasSlot *sMeasFind(uint64_t ent) {
         if (dt < 1.f / 240.f) dt = 1.f / 240.f;
         if (dt > 1.f / 20.f) dt = 1.f / 20.f;
 
-        // "smooth" = how many ticks the whole turn is spread over; the
-        // closed loop re-measures anyway, so the gain only shapes the
-        // feel. #219 — the floor was 0.25 (with the default smooth=3 the
-        // base gain was 0.33): a third of the residual per tick while the
-        // game's aim assist keeps re-pulling toward the body is exactly
-        // "aim vẫn còn quá lỏng lẻo". Half the residual per tick is
-        // still never an overshoot (gain <= 1 closes AT MOST the live
-        // residual — the #209 disaster was gain > 1), and it makes our
-        // step consistently larger than the assist's per-frame bias.
-        float gain = 1.f / MAX(cfg.aimSmooth, 1.f);
-        if (gain < 0.5f) gain = 0.5f;
-        if (gain > 1.f) gain = 1.f;
-        // #219 — snap deadband: at least 1°, so once the crosshair is
-        // inside a head-sized window the loop lands on it in ONE tick
-        // instead of easing the last few pixels (the "cà giật" tail).
+        // ============================================================
+        // #278 — STEERING REWRITE (user: "viết lại cơ chế di chuyển tâm
+        // lại để aim mượt mà nhanh chóng nhanh hơn mạnh hơn ghim chặt
+        // hơn vào đầu nhiều hơn"). The old band gains closed only 68–85 %
+        // of a mid residual per tick and the band edges themselves read
+        // as speed jerks ("giật giật"). The game's own integration is the
+        // real rate limiter (measured 0.1–0.6 of each commanded step,
+        // never overshooting — #209/#210), so the commanded step is now
+        // the FULL live residual every tick (gain 1.0, hard-capped) and
+        // the smoothness comes from the slew shaping + oscillation
+        // damping in the step below. The aim POINT is untouched by any of
+        // this (#250: it stays the measured head coordinate).
+        // ============================================================
+        float gain = 1.f;   // #278: full residual close (was band-shaped)
         float snapDeg = cfg.aimSnapDeg;
-        if (snapDeg < 0.6f) snapDeg = 0.6f;   // #273: 1.0→0.6° — snap lands ON the head
-        if (snapDeg > 0.f) {
-            // deadband: once the target is inside the snap radius we
-            // land on it in one tick (stops the aim orbiting a head)
-            if (haveScreen) {
-                float snapPx = (focalY > 1.f)
-                    ? focalY * tanf(snapDeg * 3.14159265f / 180.f)
-                    : 3.f;
-                float dxs = (float)tScr.x - (float)screenCenter.x;
-                float dys = (float)tScr.y - (float)screenCenter.y;
-                if (sqrtf(dxs * dxs + dys * dys) <= snapPx) gain = 1.f;
-            }
-        }
-        // #156: the fixed gain (1/smooth = 0.33) closes a third of the
-        // residual per tick while a moving target keeps re-opening it, so
-        // the lock trailed a walking/strafing enemy forever and the
-        // telemetry stayed at err=5…17°. Scale the gain with the residual:
-        // small corrections keep the smooth anti-jitter feel, anything
-        // bigger than ~5 % of the focal snaps hard (the rate limit below
-        // still bounds the angular speed).
-        if (haveScreen) {
-            float ddx = (float)tScr.x - (float)screenCenter.x;
-            float ddy = (float)tScr.y - (float)screenCenter.y;
-            float e0 = sqrtf(ddx * ddx + ddy * ddy);
-            float band = MAX((focalY > 1.f ? focalY * 0.05f : 16.f), 16.f);
-            // #277 — A MOVING TARGET GETS THE FULL GAIN SOONER (user:
-            // "bắt vào đầu lúc địch di chuyển ok hơn"). The residual a
-            // running enemy re-opens every tick sits in the MID bands, so
-            // the loop closed only 68–85 %/tick and trailed the head for
-            // seconds (10:01 log: spd=4.9m/s while viewErr=15° held).
-            // When the MEASURED velocity EMA says the target is moving,
-            // the band thresholds halve — a small residual already snaps
-            // at gain 1.0. This is gain on the LIVE measured residual
-            // only: NO lead offset is added to the aim point (#250 ban
-            // on prediction stands — the point stays the head coordinate).
-            float tgtSpd277 = sqrtf(sLeadLastA[0] * sLeadLastA[0] +
-                                    sLeadLastA[1] * sLeadLastA[1] +
-                                    sLeadLastA[2] * sLeadLastA[2]);
-            if (tgtSpd277 > 0.8f) band *= 0.5f;
-            // #219 — band gains raised (0.65→0.80, 0.45→0.60): mid-range
-            // residuals now close in 2–3 ticks instead of 4–6, which is
-            // the "aim chặt hơn" the ask is about. Still capped at 1.0 —
-            // never overdrive (see #210).
-            if (e0 > band * 4.f)      gain = 1.f;
-            else if (e0 > band)       gain = MAX(gain, 0.85f);   // #273: 0.80→0.85
-            else if (e0 > band * 0.4f) gain = MAX(gain, 0.68f);   // #273: 0.60→0.68
-        }
+        if (snapDeg < 0.6f) snapDeg = 0.6f;   // #273: snap lands ON the head
+        float residRad278 = 0.f;   // #278: live residual angle (sign self-heal + log)
         float maxStepRad = cfg.aimMaxTurnRate * 3.14159265f / 180.f * dt;
         if (maxStepRad < 0.10f) maxStepRad = 0.10f;   // #277: floor 2.9→5.7°/tick
-        // #275 — the deviation limit is gone, so a lock can start 200+ px
-        // off the crosshair: allow up to ~7°/tick while the residual is
-        // large (small corrections keep the smooth cap above).
-        if (haveScreen) {
-            float ex0 = (float)tScr.x - (float)screenCenter.x;
-            float ey0 = (float)tScr.y - (float)screenCenter.y;
-            if (sqrtf(ex0 * ex0 + ey0 * ey0) >
-                    (focalY > 1.f ? focalY * 0.12f : 40.f) &&
-                maxStepRad < 0.12f)
-                maxStepRad = 0.12f;
-        }
+        // #275/#278 — a lock may start far off the crosshair: keep the
+        // 5.7°-floor above and allow the configured cap to do the rest.
         // ============================================================
         // #209 — CLOSED LOOP ON THE VIEW, NOT ON OUR OWN ARITHMETIC.
         // The camera integrates only a FRACTION of the quaternion we write:
@@ -1889,7 +1910,8 @@ static FFMeasSlot *sMeasFind(uint64_t ent) {
         // camera past the head. Measured, rejected, reverted.
         // `kView` stays in the log as a DIAGNOSTIC only (`gainEff == gain`).
         // ============================================================
-        float gainEff = gain;
+        // #278: gainEff removed with the band gains — the step above IS
+        // the gain now (full residual, slew-shaped).
 
         // ---- learned sign conventions ----------------------------------
         // A build whose quaternion pitch axis is inverted would make the
@@ -2532,12 +2554,110 @@ static FFMeasSlot *sMeasFind(uint64_t ent) {
         // accurate; it is now used exactly as read. sFocK + the aimFoc
         // log line are REMOVED ("xoá bỏ code logic thừa").
         float focalUseX = focalX, focalUseY = focalY;
+        BOOL snapFlag278 = NO, dampFlag278 = NO;   // #278 telemetry
         if (haveScreen && haveFocal) {
-            FFAimStepScreen(cur, (float)tScr.x, (float)tScr.y,
-                            (float)screenCenter.x, (float)screenCenter.y,
-                            focalUseX, focalUseY, gainEff, maxStepRad,
-                            sSignYaw, sSignPitch, q);
-            err = FFQuatAngle(cur, q);
+            // ============================================================
+            // #278 — THE CROSSHAIR MOVEMENT, REWRITTEN. The desired step
+            // is the FULL live screen residual converted to angles (pixel
+            // offset → atan → radians) — measured, never predicted. Three
+            // mechanisms shape the travel:
+            //   SNAP     — inside the snap radius the loop lands exactly
+            //              on the head in one tick and PINS (no tail, no
+            //              orbit — "ghim chặt hơn vào đầu").
+            //   SLEW     — outside it, the commanded angular step may only
+            //              CHANGE by maxAccel per tick, so the crosshair
+            //              accelerates and glides instead of jerking ("mượt
+            //              mà"); a direction reversal may change 2× faster
+            //              so a juking enemy is not lagged.
+            //   DAMPING  — repeated residual sign flips while the target
+            //              itself is still = the loop ringing against the
+            //              game's assist/recoil: the step halves for a few
+            //              ticks ("không giật giật"). Never a sign flip of
+            //              the convention — only the step magnitude.
+            // Own-body jump (user airborne) tightens the shaping: the
+            // camera bobs vertically while jumping and that bob must not
+            // shake the aim ("nhảy lên bắn … chặt hơn"). The composition
+            // is the same proven one FFAimStepScreen used: world yaw
+            // pre-multiply, local pitch post-multiply.
+            // ============================================================
+            float rx = (float)tScr.x - (float)screenCenter.x;
+            float ry = (float)tScr.y - (float)screenCenter.y;
+            float desYaw = atanf(rx / MAX(focalUseX, 1.f)) * (float)sSignYaw;
+            float desPit = atanf(ry / MAX(focalUseY, 1.f)) * (float)sSignPitch;
+            float desMag = sqrtf(desYaw * desYaw + desPit * desPit);
+            if (desMag > maxStepRad && desMag > 1e-6f) {
+                float k278 = maxStepRad / desMag;
+                desYaw *= k278; desPit *= k278;
+            }
+            residRad278 = atanf(sqrtf(rx * rx + ry * ry) / MAX(focalUseY, 1.f));
+            float snapPx278 = (focalUseY > 1.f)
+                ? focalUseY * tanf(snapDeg * 3.14159265f / 180.f) : 3.f;
+            BOOL inSnap278 = (rx * rx + ry * ry) <= snapPx278 * snapPx278;
+            snapFlag278 = inSnap278;
+            static float sStepYaw = 0.f, sStepPit = 0.f;
+            static CFAbsoluteTime sStepAt = 0;
+            float dtS = (float)(nowT - sStepAt);
+            if (!(dtS > 0.f) || dtS > 0.1f) dtS = 1.f / 60.f;
+            sStepAt = nowT;
+            // own vertical motion (user jumping / falling)
+            static float sOwnY278 = 0.f; static BOOL sOwnYHave278 = NO;
+            float ownVy278 = (sOwnYHave278 && dtS > 1e-4f)
+                ? fabsf(lp.worldPos.y - sOwnY278) / dtS : 0.f;
+            sOwnY278 = lp.worldPos.y; sOwnYHave278 = YES;
+            BOOL ownAir278 = ownVy278 > 1.5f;
+            float maxAccel = 0.10f * (dtS * 60.f);   // ≈5.7°/tick per tick ramp
+            if (maxAccel < 0.04f) maxAccel = 0.04f;
+            if (ownAir278) maxAccel *= 0.6f;
+            float stepYaw, stepPit;
+            if (inSnap278) {
+                // snap bypasses the slew shaper — pin to the head NOW,
+                // and reset the shaper at the pin (no stale ramp).
+                stepYaw = desYaw; stepPit = desPit;
+                sStepYaw = 0.f; sStepPit = 0.f;
+            } else {
+                float ay = maxAccel, ap = maxAccel;
+                if (desYaw * sStepYaw < 0.f) ay *= 2.f;   // reversal: faster
+                if (desPit * sStepPit < 0.f) ap *= 2.f;
+                float dys278 = desYaw - sStepYaw;
+                float dps278 = desPit - sStepPit;
+                if (dys278 > ay) dys278 = ay; else if (dys278 < -ay) dys278 = -ay;
+                if (dps278 > ap) dps278 = ap; else if (dps278 < -ap) dps278 = -ap;
+                stepYaw = sStepYaw + dys278;
+                stepPit = sStepPit + dps278;
+                sStepYaw = stepYaw; sStepPit = stepPit;
+            }
+            // ---- oscillation damping (anti "giật giật") -----------------
+            {
+                static float sPrevRX278 = 0.f, sPrevRY278 = 0.f;
+                static int sFlipX278 = 0, sFlipY278 = 0;
+                static CFAbsoluteTime sDampUntil278 = 0;
+                static FFVector3 sDampTgt278 = {0.f, 0.f, 0.f};
+                static BOOL sDampSeen278 = NO;
+                float tmx278 = tgt.x - sDampTgt278.x;
+                float tmz278 = tgt.z - sDampTgt278.z;
+                BOOL still278 = (!sDampSeen278) ||
+                    (sqrtf(tmx278 * tmx278 + tmz278 * tmz278) < 0.02f);
+                sDampTgt278 = tgt; sDampSeen278 = YES;
+                if (still278) {
+                    if (sPrevRX278 * rx < 0.f) sFlipX278++; else sFlipX278 = 0;
+                    if (sPrevRY278 * ry < 0.f) sFlipY278++; else sFlipY278 = 0;
+                } else { sFlipX278 = 0; sFlipY278 = 0; }
+                sPrevRX278 = rx; sPrevRY278 = ry;
+                int flipNeed278 = ownAir278 ? 2 : 3;
+                if (sFlipX278 >= flipNeed278 || sFlipY278 >= flipNeed278) {
+                    sDampUntil278 = nowT + 0.12;
+                    sFlipX278 = 0; sFlipY278 = 0;
+                }
+                if (nowT < sDampUntil278 && !inSnap278) {
+                    stepYaw *= 0.5f; stepPit *= 0.5f;
+                    dampFlag278 = YES;
+                }
+            }
+            float q1[4];
+            FFQuatRotY(cur, stepYaw, q1);
+            FFQuatRotX(q1, stepPit, q);
+            FFQuatNormalize(q);
+            err = sqrtf(stepYaw * stepYaw + stepPit * stepPit);   // applied step (rad)
             sPrevStepDeg = err * 57.29578f;   // #209: input of the k estimator
         } else {
             // #162 (user: "xoá hẳn absolute resolve"): the absolute
@@ -2794,7 +2914,10 @@ static FFMeasSlot *sMeasFind(uint64_t ent) {
         // two safety properties: sustained large error (>25 deg) for
         // ~0.75 s, and a VP forward with a usable y component.
         static int sBadErrN = 0;
-        if (err > 25.f * 3.14159265f / 180.f) {
+        // #278: trigger on the live RESIDUAL angle — `err` is now the
+        // (rate-capped) applied step, which can never exceed ~15°/tick, so
+        // the old `err > 25°` test could never fire again.
+        if (residRad278 > 25.f * 3.14159265f / 180.f) {
             if (++sBadErrN > 45) {
                 sBadErrN = 0;
                 float vf2[3] = {0.f, 0.f, 0.f};
@@ -2852,7 +2975,7 @@ static FFMeasSlot *sMeasFind(uint64_t ent) {
             BOOL st = sAimStuck;
             BOOL co = [reader camEyeBoneSource];
             h([NSString stringWithFormat:
-                @"aim(245) lock: %@ addr=0x%llX tgt=[%.1f,%.1f,%.1f] aimT=[%.1f,%.1f,%.1f] eye=[%.1f,%.1f,%.1f] headBest=[%.1f,%.1f,%.1f] scr=(%.0f,%.0f) dist=%.0fm err=%.1fdeg q=(%.3f,%.3f,%.3f,%.3f) ps=%d f=%d a=%d wrote=%d stuck=%d offScr=%d scoped=%d zoom=%.2f vpOK=%d stale=%d alive=%d self=%d mate=%d far=%d off=%d cone=%d tgtMate=%d tgtKn=%d tgtHeadH=%.2f hH=%.2f hOK=%d src=%@ path=%@ foc=%.0f lead=(%.1f,%.1f,%.1f) trk=%d tLag=%.2f hSrc=%s",
+                @"aim(245) lock: %@ addr=0x%llX tgt=[%.1f,%.1f,%.1f] aimT=[%.1f,%.1f,%.1f] eye=[%.1f,%.1f,%.1f] headBest=[%.1f,%.1f,%.1f] scr=(%.0f,%.0f) dist=%.0fm err=%.1fdeg q=(%.3f,%.3f,%.3f,%.3f) ps=%d f=%d a=%d wrote=%d stuck=%d offScr=%d scoped=%d zoom=%.2f vpOK=%d stale=%d alive=%d self=%d mate=%d far=%d off=%d cone=%d tgtMate=%d tgtKn=%d tgtHeadH=%.2f hH=%.2f hOK=%d src=%@ path=%@ foc=%.0f lead=(%.1f,%.1f,%.1f) trk=%d tLag=%.2f hSrc=%s res=%.1f snap=%d damp=%d",
                 targetName, best ? best.address : 0ULL,
                 best ? best.worldPos.x : 0.f, best ? best.worldPos.y : 0.f, best ? best.worldPos.z : 0.f,
                 tgt.x, tgt.y, tgt.z,
@@ -2887,7 +3010,9 @@ static FFMeasSlot *sMeasFind(uint64_t ent) {
                  ((sTrkSrc == 5) ? "chain" :
                   ((sTrkSrc == 6) ? "chainY" :
                    ((sTrkSrc == 7) ? "box" :
-                    ((sTrkSrc == 8) ? "held" : [reader ffHeadSrcName])))))]);
+                    ((sTrkSrc == 8) ? "held" : [reader ffHeadSrcName]))))),
+                (double)(residRad278 * 57.29578f),
+                snapFlag278 ? 1 : 0, dampFlag278 ? 1 : 0]);
             // #150: candidate-gate summary, once per 6 log ticks — the
             // single number that answers "why is the aim not locking".
             if (nowT - sCandLogAt > 6.0) {
