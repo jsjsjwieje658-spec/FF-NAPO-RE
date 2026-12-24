@@ -1979,9 +1979,15 @@ static void FFFloatLine(FFMemory *mem, uint64_t addr, const char *tag, char *out
         if (keepRealEye) {
             eye.x = _camPos.x; eye.y = _camPos.y; eye.z = _camPos.z;
         } else {
-            eye.x = _localPos[0] - _eyeFwd[0] * 8.f;
-            eye.y = (_camEyeY > 0.f ? _camEyeY : (_localPos[1] + FFBoneHeadHeightForPose(POSE_STANDING))) - _eyeFwd[1] * 8.f;
-            eye.z = _localPos[2] - _eyeFwd[2] * 8.f;
+            // #276 — 8 m → 2.5 m behind the head. The derived eye exists to
+            // approximate the third-person camera, and the camera orbits at
+            // 1.5-3.5 m; at 8 m every enemy closer than 8 m projected BEHIND
+            // the eye → z<0.5 → why=2 → blank ESP. The 07:21 lobby/training
+            // log blanked constantly with everyone at 2-20 m. 2.5 m keeps
+            // close enemies in front of the eye.
+            eye.x = _localPos[0] - _eyeFwd[0] * 2.5f;
+            eye.y = (_camEyeY > 0.f ? _camEyeY : (_localPos[1] + FFBoneHeadHeightForPose(POSE_STANDING))) - _eyeFwd[1] * 2.5f;
+            eye.z = _localPos[2] - _eyeFwd[2] * 2.5f;
         }
         static BOOL sFwdLog = NO;
         if (!sFwdLog) {
@@ -2985,6 +2991,7 @@ static BOOL ffr_cstrEq(FFMemory *mem, uint64_t ptr, const char *want) {
 }
 
 static int sSfOff = -1;            // -1 = unprobed, 0 = failed, else offset
+static int sSfBadN = 0;           // #276 consecutive bad reads at the cached offset
 
 static uint64_t FFStaticFieldsOfClass(uint64_t klass, const char *expectName) {
     if (!klass) return 0;
@@ -2992,11 +2999,21 @@ static uint64_t FFStaticFieldsOfClass(uint64_t klass, const char *expectName) {
     if (sSfOff > 0) {
         uint64_t sf = 0;
         if ([mem read:klass + (uint64_t)sSfOff to:&sf size:8] &&
-            sf > 0x100000000ULL && sf < 0x800000000ULL)
+            sf > 0x100000000ULL && sf < 0x800000000ULL) {
+            sSfBadN = 0;
             return sf;
+        }
+        // #276 — ONE transient bad read must not destroy a working offset.
+        // The 07:21 log lost the whole fire/ADS chain every 2 s because a
+        // single bad read reset sSfOff → the Instance check then failed
+        // (UIBaseScene.Instance is NULL outside a match) → klass wiped →
+        // rescan → loop. Three consecutive failures → re-probe.
+        if (++sSfBadN < 3) return 0;
+        sSfBadN = 0;
         sSfOff = -1;               // build/layout changed → re-probe
     }
-    static const int kCand[] = { 0xB8, 0xB0, 0xC0, 0xA8, 0xC8, 0xD0 };
+    static const int kCand[] = { 0xB8, 0xB0, 0xC0, 0xA8, 0xC8, 0xD0,
+                                 0xA0, 0xD8, 0x98, 0xE0 };
     for (unsigned i = 0; i < sizeof(kCand) / sizeof(kCand[0]); i++) {
         uint64_t sf = 0;
         if (![mem read:klass + (uint64_t)kCand[i] to:&sf size:8]) continue;
@@ -3059,7 +3076,7 @@ void FFDiagLog(NSString *fmt, ...) {
         CFAbsoluteTime tK = CFAbsoluteTimeGetCurrent();
         if (tK - sFdK > 5.0) {
             sFdK = tK;
-            [self log:@"fireDiag: klass=0 (classScan retrying 2s) — fire/ADS undetectable, aim cannot engage"];
+            [self log:@"fireDiag: klass=0 (classScan retrying 2s) — fire/ADS undetectable, scope engage stays active"];
         }
         return NO;
     }
@@ -3069,12 +3086,39 @@ void FFDiagLog(NSString *fmt, ...) {
     if (!sf)
         [mem read:sFbKlassV + OFF_KLASS_STATIC_FIELDS to:&sf size:8];
     if (sf < 0x100000000ULL || sf >= 0x800000000ULL) {
-        // #273 — SELF-HEAL. The klass pointer went stale (match scene
-        // change / teardown) — the pre-273 code returned NO forever and
-        // never re-ran classScan (the cached klass stayed non-zero), so
-        // the trigger was DEAD for the rest of the session ("mất aim
-        // không ăn nữa luôn nhưng đa số vẫn ăn"). Drop the cached klass
-        // so the background classScan re-resolves it immediately.
+        // #276 — VALIDATE THE KLASS BY ITS OWN NAME BEFORE DESTROYING IT.
+        // The 07:21 log looped `sf=0x0 bad (klass=0x1287BDCA8, sfOff=-1) —
+        // re-resolving` every 2 s for the entire session: the klass is REAL
+        // (its own name says UIBaseScene) but UIBaseScene.Instance is NULL
+        // outside a match (lobby / training ground), so the Instance-based
+        // sf check can never pass, the klass was wiped each round and the
+        // roster's shared klass died with it (rosterDiag k=0x0). A valid
+        // klass is KEPT — the sf resolves itself the moment the Instance
+        // appears. Only a klass whose own name is NOT UIBaseScene is a
+        // stale/false pointer → wipe + rescan.
+        int kNameOK = 0;   // 1 = verified UIBaseScene, -1 = wrong, 0 = unreadable
+        {
+            uint64_t namePtr = 0, anyPtr = 0;
+            for (int offK = 8; offK <= 0x38 && kNameOK == 0; offK += 8) {
+                if (![mem read:sFbKlassV + (uint64_t)offK to:&namePtr size:8]) continue;
+                if (namePtr < 0x100000000ULL || namePtr >= 0x800000000ULL) continue;
+                anyPtr = namePtr;
+                if (ffr_cstrEq(mem, namePtr, "UIBaseScene")) kNameOK = 1;
+            }
+            if (kNameOK == 0 && anyPtr) kNameOK = -1;   // readable, but not the name
+        }
+        if (kNameOK >= 0) {
+            static CFAbsoluteTime sFdL = 0;
+            CFAbsoluteTime tL = CFAbsoluteTimeGetCurrent();
+            if (tL - sFdL > 15.0) {
+                sFdL = tL;
+                [self log:[NSString stringWithFormat:
+                    @"fireDiag: UIBaseScene.Instance/static not ready (klass=0x%llX kept, sfOff=%d) — lobby/training? fire waits for the match, scope engage stays active",
+                    sFbKlassV, sSfOff]];
+            }
+            return NO;
+        }
+        // genuinely wrong/stale klass → drop it so classScan re-resolves
         atomic_store(&sFbKlass, 0);
         atomic_store(&sUIBKlass, 0);
         sSfOff = -1;
@@ -3084,15 +3128,29 @@ void FFDiagLog(NSString *fmt, ...) {
         if (tS - sFdS > 5.0) {
             sFdS = tS;
             [self log:[NSString stringWithFormat:
-                @"fireDiag: sf=0x%llX bad (klass=0x%llX, sfOff=%d) — re-resolving",
+                @"fireDiag: sf=0x%llX bad (klass=0x%llX name!=UIBaseScene, sfOff=%d) — re-resolving",
                 sf, sFbKlassV, sSfOff]];
         }
         return NO;
     }
     [mem read:sf + OFF_UIBASE_INSTANCE to:&scene size:8];
     if (scene < 0x100000000ULL || scene >= 0x800000000ULL) {
-        // #273 — SELF-HEAL (same as sf-bad above): scene pointer torn
-        // down between rounds — re-resolve the klass instead of dying.
+        // #276 — scene == NULL IS THE LOBBY/TRAINING GAP, NOT A DEAD KLASS.
+        // UIBaseScene.Instance only exists inside a match; wiping the klass
+        // here destroyed the (correct) shared klass every 2 s and starved
+        // the roster with it (rosterDiag k=0x0). Keep klass + sfOff and
+        // simply wait — the reads recover on the first frame of the match.
+        if (scene == 0) {
+            static CFAbsoluteTime sFdN = 0;
+            CFAbsoluteTime tN2 = CFAbsoluteTimeGetCurrent();
+            if (tN2 - sFdN > 15.0) {
+                sFdN = tN2;
+                [self log:[NSString stringWithFormat:
+                    @"fireDiag: UIBaseScene.Instance NULL (sf=0x%llX, sfOff=%d) — lobby/training gap, keeping klass, fire waits for the match", sf, sSfOff]];
+            }
+            return NO;
+        }
+        // non-NULL garbage — genuinely torn down → re-resolve
         atomic_store(&sFbKlass, 0);
         atomic_store(&sUIBKlass, 0);
         sSfOff = -1;
@@ -8658,6 +8716,7 @@ typedef struct {
     uint8_t        dead;       // latched death
     uint8_t        aliveHits;  // consecutive roster-confirmed alive reads
     uint8_t        deadHits;   // #275 consecutive dead observations
+    CFAbsoluteTime mvLogAt;    // #276 per-entity CLEARED-log throttle
 } FFDeathSlot;
 static FFDeathSlot sDeath[96];
 
@@ -8671,11 +8730,13 @@ static FFDeathSlot *FFDeathSlotFor(uint64_t ent, BOOL create) {
     if (freeSlot) {
         freeSlot->ent = ent; freeSlot->dead = 0;
         freeSlot->aliveHits = 0; freeSlot->deadHits = 0; freeSlot->mvAliveAt = 0;
+        freeSlot->mvLogAt = 0;
         freeSlot->at = CFAbsoluteTimeGetCurrent();
         return freeSlot;
     }
     FFDeathSlot *old = &sDeath[ent % 96];   // full: evict by address hash
     old->ent = ent; old->dead = 0; old->aliveHits = 0; old->deadHits = 0; old->mvAliveAt = 0;
+    old->mvLogAt = 0;
     old->at = CFAbsoluteTimeGetCurrent();
     return old;
 }
@@ -10272,10 +10333,16 @@ int FFRosterDeadForEntity(uint64_t addr);
                         ds->mvAliveAt = CFAbsoluteTimeGetCurrent();
                     }
                     if (!p.alive || p.charDead) {
-                        [self log:[NSString stringWithFormat:
-                            @"deathLatch CLEARED by movement: %@ e=0x%llX moved=%.1fm — alive again",
-                            p.name.length ? p.name : @"?",
-                            (unsigned long long)p.address, mv]];
+                        // #276 — per-entity log throttle: the training-ground
+                        // respawn churn printed this 30× in 2 minutes.
+                        CFAbsoluteTime tMl = CFAbsoluteTimeGetCurrent();
+                        if (ds && (tMl - ds->mvLogAt) > 5.0) {
+                            ds->mvLogAt = tMl;
+                            [self log:[NSString stringWithFormat:
+                                @"deathLatch CLEARED by movement: %@ e=0x%llX moved=%.1fm — alive again",
+                                p.name.length ? p.name : @"?",
+                                (unsigned long long)p.address, mv]];
+                        }
                     }
                     p.alive = YES;
                     p.charDead = NO;

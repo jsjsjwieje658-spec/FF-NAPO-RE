@@ -1343,3 +1343,25 @@ ESP (user: "cải tiến code core esp và draw esp hiện đại logic thông m
   the derived-eye fallback instead of running on a frozen camera).
 
 Build: clean, 0 errors 0 warnings; deb 161484 B.
+
+## Build 276 — scope engage survives dead trigger reader + fire-state wipe-loop killed + close-range ESP no longer blanks (07:21 log)
+
+Log [07:21:54–07:23:52] (275) was recorded in the training/lobby island — constant respawns, local HP flapping 0↔200, teleporting camera. Three root causes, all pinned by code forensics:
+
+### P0 — aim dead the whole session despite 4 scope opens
+`fireDiag: sf=0x0 bad (klass=0x1287BDCA8, sfOff=-1) — re-resolving` every 5 s, `classScan → 0x1287BDCA8` every 2 s, `rosterDiag k=0x0`, `aim(254) idle: fire=0 ads=0 hold=0` throughout, zero "Aim scan" lines. Mechanism: UIBaseScene.Instance is NULL outside a real match → FFStaticFieldsOfClass' Instance-name check fails → sSfOff stays −1, fallback klass+0xB8 reads 0 → the sf-bad AND scene==0 paths both WIPE `sFbKlass=0; sUIBKlass=0; sSfOff=-1; sFbLast=0` → classScan re-finds the same (correct!) klass 0x1287BDCA8 → stored → wiped again → infinite loop. Same loop started at 22:37:16 right after the 22:34 match ended — confirms the "Instance NULL outside a match" trigger. Matrix scope zoom WAS observable (`scope zoom on: Z=2.16`, scopeDiag `last=3.60`, ads=0) but engageTrig never saw it.
+
+Fixes:
+1. **FFCheat engageTrig** — `scopeByZoom = [reader scopedViewActive]` (focal > 1.02, derived from the observed VP matrix — a measured signal, per the user's unconditional "mở scope thì mới aim") → `engageTrig = trigFire || holdFire || trigAim || scopeByZoom`. Scope now engages aim even when the trigger reader is dead. Idle log gains `z=%.2f`.
+2. **readFireState sf-bad** — validate the klass by its own name (K+8..+0x38 content == "UIBaseScene", same window classScan uses) before destroying it: valid → KEEP klass/sfOff, log once/15 s "UIBaseScene.Instance/static not ready … lobby/training? fire waits for the match, scope engage stays active", return NO; wrong name → wipe + rescan (genuine stale klass); unreadable → keep (fail-safe, worst case = old behavior).
+3. **readFireState scene-bad** — `scene == 0` is the lobby/training gap, NOT a dead klass: keep klass + sfOff, log once/15 s, return NO. Only non-NULL garbage wipes + rescans. Recovery on first match frame is now instant (no 2 s loop), and rosterEnsure keeps its klass (rosterDiag k was 0x0 purely because of the wipe-loop).
+4. **FFStaticFieldsOfClass** — one transient bad read no longer resets a working sSfOff (3 consecutive failures → re-probe); kCand extended {0xB8,0xB0,0xC0,0xA8,0xC8,0xD0,0xA0,0xD8,0x98,0xE0}.
+5. klass=0 fireDiag message updated: "scope engage stays active".
+
+### P1 — ESP blanking in close-range fights (`ESP blank: players=13 vpStale=0 why=2`)
+why=2 = project() `z < 0.5` (behind / too close). When the camera pose was rejected (div>25°, why=7) the derived eye = localPos − fwd·8 (8 m BEHIND the player) — every enemy closer than 8 m projected behind the eye → blank/tiny. The code's own comment says the TPS camera orbits at 1.5–3.5 m → derived eye moved to 2.5 m.
+
+### P2 — `deathLatch CLEARED by movement` spam (30+/2 min)
+FFDeathSlot gains mvLogAt; the CLEARED log is throttled per entity to 1/5 s (unlatch behavior unchanged).
+
+All standing invariants held: no fabricated coordinates, no lead offset on aim point, scope/fire-only engage (scope detection via measured zoom = the user's own unconditional scope order), visual-ring-only aimFov, wrong-serve-worse-than-no-serve.

@@ -540,16 +540,25 @@ static FFMeasSlot *sMeasFind(uint64_t ent) {
         //   released lock and restores it within 0.4 s).
         // Scope engages UNCONDITIONALLY (not behind aimOnAds) — the
         // user's order makes "mở scope thì aim" a hard rule.
-        BOOL engageTrig = trigFire || holdFire || (trigAim != 0);
+        // #276 — SCOPE ENGAGES EVEN WHEN THE TRIGGER READER IS DEAD. The
+        // 07:21 session scoped 4× (`scope zoom on: Z=2.16` — the VP matrix
+        // OBSERVES it) while fireDiag was stuck at `sf=0x0 bad … fire/ADS
+        // undetectable` → trigAim stayed 0 → the aim never engaged once.
+        // The user's order is unconditional ("mở scope thì mới aim") and the
+        // observed matrix zoom is a real, measured signal — scopedViewActive
+        // (focal > 1.02) cannot disagree with what is on screen.
+        BOOL scopeByZoom = [reader scopedViewActive];
+        BOOL engageTrig = trigFire || holdFire || (trigAim != 0) || scopeByZoom;
         if (!engageTrig) {
             [reader ffSetAimLock:0];   // release the lock → game's catch returns
             if (nowT - sAimIdleLog > 4.0) {
                 sAimIdleLog = nowT;
                 void (^h)(NSString *) = reader.logHandler;
                 if (h) h([NSString stringWithFormat:
-                    @"aim(254) idle: fire=%d ads=%d hold=%d — aim runs only "
-                    @"while firing or scoped",
-                    trigFire, trigAim, holdFire ? 1 : 0]);
+                    @"aim(254) idle: fire=%d ads=%d hold=%d z=%.2f — aim runs "
+                    @"only while firing or scoped",
+                    trigFire, trigAim, holdFire ? 1 : 0,
+                    (double)[reader effectiveZoom]]);
             }
             return;
         }
