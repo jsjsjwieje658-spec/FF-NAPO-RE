@@ -340,7 +340,7 @@
     _stopBtn.enabled = YES; _stopBtn.alpha = 1.0;
     
     if (_timer) { [_timer invalidate]; _timer = nil; }  // no double-timer leak
-    _timer = [NSTimer scheduledTimerWithTimeInterval:0.5 target:self selector:@selector(tick) userInfo:nil repeats:YES];
+    _timer = [NSTimer scheduledTimerWithTimeInterval:0.05 target:self selector:@selector(tick) userInfo:nil repeats:YES];   // #282: cadence decided inside tick
     [self log:@"Scanner running!" level:@"OK"];
 }
 
@@ -370,6 +370,27 @@
     dispatch_once(&onceToken, ^{
         scanQueue = dispatch_queue_create("com.napo.esp.scan", DISPATCH_QUEUE_SERIAL);
     });
+    // #282 — MATCH-ENTRY BURST + ADAPTIVE CADENCE ("tang toc kha nang
+    // quet … de khi vao tran la san sang luon khong phai doi quet dich").
+    // The scan used to ride whatever timer was created last (startScan
+    // built a 0.5 s one = 2 Hz — a full second of blind boxes at every
+    // match start). The timer now always fires 20x/s and the SCAN itself
+    // is gated here: full rate (0.05 s) for 4 s after the roster appears
+    // or jumps (match just populated / players streamed in), then 0.25 s
+    // steady — twice the old steady rate and 10x at match entry, with the
+    // single-flight guard keeping the cost bounded.
+    static CFAbsoluteTime sNextScan282 = 0;
+    static NSUInteger sLastCount282 = 0;
+    static CFAbsoluteTime sBurstUntil282 = 0;
+    CFAbsoluteTime tNow282 = CFAbsoluteTimeGetCurrent();
+    NSUInteger pub282 = [FFGame shared].players.count;
+    if (pub282 != sLastCount282) {
+        if (pub282 > 0 && sLastCount282 == 0) sBurstUntil282 = tNow282 + 4.0;
+        if (pub282 > sLastCount282 + 3) sBurstUntil282 = tNow282 + 4.0;
+        sLastCount282 = pub282;
+    }
+    if (tNow282 < sNextScan282 && tNow282 >= sBurstUntil282) return;
+    sNextScan282 = tNow282 + (tNow282 < sBurstUntil282 ? 0.05 : 0.25);
     if (busy) return;
     busy = YES;
     dispatch_async(scanQueue, ^{

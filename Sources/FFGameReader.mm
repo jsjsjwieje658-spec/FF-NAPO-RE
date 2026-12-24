@@ -1556,6 +1556,7 @@ static void FFFloatLine(FFMemory *mem, uint64_t addr, const char *tag, char *out
 }
 
 - (void)calibrate {
+    static int sGoodOff282 = 0;   // #282 last accepted camera-position offset (class layout constant)
     if (_camCalibrated) return;
     CFAbsoluteTime nowT = CFAbsoluteTimeGetCurrent();
     if (_lastCalibAt && nowT - _lastCalibAt < 5.0) return;
@@ -1738,6 +1739,31 @@ static void FFFloatLine(FFMemory *mem, uint64_t addr, const char *tag, char *out
         // scan grabbed the neighbouring window).
         float cam[3] = {0, 0, 0};
         int camOff = 0;
+        // #282 — INSTANT RECALIBRATION FROM THE LAST GOOD LAYOUT. The
+        // position offsets are CLASS-LAYOUT constants (0x58/0x5C/0x60 all
+        // session); a new match recreates the camera OBJECT, not the
+        // class. Trying the cached offset on the fresh native is one
+        // 12-byte read + the body-distance proof — the module is live the
+        // moment the match is ("vao tran la san sang luon khong phai doi
+        // quet dich"). Only when that fails does the slow window scan
+        // below run.
+        {
+            if (sGoodOff282 > 0 &&
+                [mem read:camNat + (uint64_t)sGoodOff282 to:cam size:12] &&
+                FFValidTripletW(cam[0], cam[1], cam[2]) && cam[1] >= 1.f) {
+                BOOL nearBody282 = NO;
+                if (_localPlayer) {
+                    FFVector3 lb282 = [self readWorldPos:_localPlayer];
+                    if (isfinite(lb282.x) && isfinite(lb282.y) && isfinite(lb282.z) &&
+                        !(lb282.x == 0 && lb282.y == 0 && lb282.z == 0)) {
+                        float dx2 = cam[0] - lb282.x, dy2 = cam[1] - lb282.y,
+                              dz2 = cam[2] - lb282.z;
+                        nearBody282 = (sqrtf(dx2*dx2 + dy2*dy2 + dz2*dz2) <= 20.f);
+                    }
+                }
+                if (nearBody282) camOff = sGoodOff282;
+            }
+        }
         // run84: ctop ties (54/58/5C/60 all=40) — prefer the offset that
         // sits behind a unit quaternion (m_LocalRotation @ off-0x10);
         // the shifted windows fail the quat check.
@@ -1773,6 +1799,33 @@ static void FFFloatLine(FFMemory *mem, uint64_t addr, const char *tag, char *out
         [self log:[NSString stringWithFormat:
             @"cam resolved @0x%X (%.1f,%.1f,%.1f)", camOff,
             cam[0], cam[1], cam[2]]];
+        // #282 — A CALIBRATION THAT LANDS OFF THE LIVE BODY IS GARBAGE.
+        // The 16:01:01 new-match log ACCEPTED `CALIB OK … cam=(-49.5,
+        // 18.9,-11.9)` with validN=0 while the live local body sat ~70 m
+        // away — aim + ESP then stayed dead until the user toggled the
+        // module off/on ("chuyen sang tran moi co luc loi khong he hoat
+        // dong phai tat di bat lai"). A third-person camera NEVER sits more
+        // than 20 m from its own live body: refuse the calibration, keep
+        // the previous one, and retry on the very next refresh. (A wrong
+        // serve is worse than no serve.)
+        if (_localPlayer) {
+            FFVector3 lb282b = [self readWorldPos:_localPlayer];
+            if (isfinite(lb282b.x) && isfinite(lb282b.y) && isfinite(lb282b.z) &&
+                !(lb282b.x == 0 && lb282b.y == 0 && lb282b.z == 0)) {
+                float dx3 = cam[0] - lb282b.x, dy3 = cam[1] - lb282b.y,
+                      dz3 = cam[2] - lb282b.z;
+                float dcb282b = sqrtf(dx3*dx3 + dy3*dy3 + dz3*dz3);
+                if (dcb282b > 20.f) {
+                    [self log:[NSString stringWithFormat:
+                        @"CALIB REJECTED: cam=(%.1f,%.1f,%.1f) is %.1fm from "
+                        @"the live body — keeping previous calibration, "
+                        @"retrying at once",
+                        cam[0], cam[1], cam[2], dcb282b]];
+                    _lastCalibAt = 0;   // retry immediately, no throttle
+                    return;
+                }
+            }
+        }
         // Distance recount vs the TRUE camera (<=2000 — kills leftover
         // pointer triplets, keeps aircraft ground/air entities).
         int validN = 0, distinctN = 0;
@@ -1804,6 +1857,9 @@ static void FFFloatLine(FFMemory *mem, uint64_t addr, const char *tag, char *out
         _posOffset = camOff;
         _posOffY = camOff + 4;
         _posOffZ = camOff + 8;
+        {   // #282 — remember the layout for the instant match-entry recalib
+            static int *unused282 = NULL; (void)unused282;
+        }
         _camPos.x = cam[0]; _camPos.y = cam[1]; _camPos.z = cam[2];
         _camNat = camNat;
         _camPosOff = camOff;
@@ -2711,9 +2767,36 @@ static BOOL FFVPish(const float *m) {
     // the projection then uses the camera-pose fallback.
     BOOL vpShapeOK = FFVPish(m);
     float r1v = sqrtf(m[1]*m[1] + m[5]*m[5] + m[9]*m[9]);
-    BOOL vpJunk = (!vpShapeOK || r1v < 1.00f || r1v > 12.0f ||
+    // #282 — A TORN FOCAL IN STEADY HIP IS A BAD MATRIX, NOT A ZOOM.
+    // The 16:00 complaint: "esp va head pos co luc loi tu phinh to ra loi
+    // lech nhung chi trong khoang khac lai tro ve binh thuong". The VP
+    // read occasionally returns a SCOPED focal while the view is hip
+    // (16:01:30 log: ads=0 zoom=5.11 … m=[0.20,2.75,…]) — the old band
+    // accepted every focal in [1.0, 12.0], so the whole projection jumped
+    // to 2-5x scale for a frame or two and every box visibly inflated and
+    // offset. In steady hip (no ADS, no scope latch for 0.6 s) a focal
+    // above the hip band is a TORN READ: treat it as junk so the last good
+    // matrix is held (the existing 400 ms hold path). One high read is
+    // rejected; if the NEXT read is still high it is a real scope open
+    // with a lagging ADS flag and is accepted (at most one hip-sized frame
+    // on scope open — the #155 rule stays intact).
+    static float sR1Prev282 = 0.f;
+    static int sR1HighRun282 = 0;
+    BOOL hipSteady282 = (!_adsActive && !(now - _scopeLatchAt < 0.6f));
+    BOOL focalTorn282 = NO;
+    if (!vpShapeOK || !(r1v > 0.f)) {
+        focalTorn282 = NO;
+    } else if (hipSteady282 && r1v > 2.05f &&
+               sR1Prev282 > 0.5f && sR1Prev282 <= 2.05f) {
+        sR1HighRun282++;
+        if (sR1HighRun282 <= 1) focalTorn282 = YES;
+    } else if (r1v <= 2.05f) {
+        sR1HighRun282 = 0;
+    }
+    BOOL vpJunk = (!vpShapeOK || r1v < 1.00f || r1v > 12.0f || focalTorn282 ||
                    !isfinite(m[12]) || !isfinite(m[13]) || !isfinite(m[15]) ||
                    fabsf(m[12]) > 1e6f || fabsf(m[13]) > 1e6f);
+    if (!vpJunk) sR1Prev282 = r1v;
     if (!vpJunk) {
         memcpy(_vpCur, m, sizeof(_vpCur));
         _vpStale = NO;

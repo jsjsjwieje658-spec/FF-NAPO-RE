@@ -1377,7 +1377,26 @@ static FFMeasSlot *sMeasFind(uint64_t ent) {
                         float jhx = t.headPos.x - sHjPrev.x;
                         float jhy = t.headPos.y - sHjPrev.y;
                         float jhz = t.headPos.z - sHjPrev.z;
-                        if (sqrtf(jhx * jhx + jhy * jhy + jhz * jhz) > 0.80f)
+                        // #282 — MEASURED-SPEED-AWARE THRESHOLD. The fixed
+                        // 0.80 m / 80 ms rejected REAL sprinting heads (a
+                        // 6-7 m/s runner plus animation sway moves more
+                        // than that) and froze the aim point on the old
+                        // coordinate — the 16:00 log's "toc do bam aim cham
+                        // … khong bat kip duoc dau dich". The body's own
+                        // MEASURED feet displacement in the same window
+                        // sets the allowance: real motion x1.6 + 0.45 m sway
+                        // margin (pure measured geometry, nothing predicted);
+                        // a genuine teleport still fails it and is rejected.
+                        float hjDt282 = (float)(nowT - sHjAt);
+                        if (hjDt282 < 0.005f) hjDt282 = 0.005f;
+                        float fm282 = sqrtf((wp.x - sHjFeet.x) * (wp.x - sHjFeet.x) +
+                                            (wp.y - sHjFeet.y) * (wp.y - sHjFeet.y) +
+                                            (wp.z - sHjFeet.z) * (wp.z - sHjFeet.z));
+                        float hjMax282 = 0.80f;
+                        float allow282 = fm282 * 1.6f + 0.45f;
+                        if (allow282 > hjMax282) hjMax282 = allow282;
+                        if (hjMax282 > 2.5f) hjMax282 = 2.5f;
+                        if (sqrtf(jhx * jhx + jhy * jhy + jhz * jhz) > hjMax282)
                             hjJump = YES;
                     }
                     if (hjJump) {
@@ -2691,8 +2710,20 @@ static FFMeasSlot *sMeasFind(uint64_t ent) {
                 float dHead = sqrtf((tgt.x - aimSrc.x) * (tgt.x - aimSrc.x) +
                                     (tgt.y - aimSrc.y) * (tgt.y - aimSrc.y) +
                                     (tgt.z - aimSrc.z) * (tgt.z - aimSrc.z));
-                float hM = best.headHeight;
-                if (!(hM > 0.25f) || !(hM < 2.4f)) hM = 1.62f;  // measured, or standing fallback
+                // #282 — THE SKULL SIZE IS head-to-chest, NOT head-over-feet.
+                // best.headHeight is the head's height ABOVE THE FEET
+                // (1.05-1.4 m); using it as the pin radius made the "snap"
+                // 3-5x bigger than the actual skull, so in close combat the
+                // loop pinned ~30 px AWAY from a 12 px head ("kho vao
+                // dau"). The physical skull size is the MEASURED head-to-
+                // chest distance (real chest node, or the composed chest);
+                // 0.30 m standing fallback when neither is sane.
+                float hM = 0.30f;
+                float hx = best.headPos.x - best.chestPos.x;
+                float hy = best.headPos.y - best.chestPos.y;
+                float hz = best.headPos.z - best.chestPos.z;
+                float hToC = sqrtf(hx * hx + hy * hy + hz * hz);
+                if (hToC > 0.12f && hToC < 0.60f) hM = hToC;
                 if (dHead > 0.4f) headAng281 = hM / dHead;
                 if (headAng281 > 0.6f) headAng281 = 0.6f;
             }
@@ -2725,6 +2756,25 @@ static FFMeasSlot *sMeasFind(uint64_t ent) {
                     g281 = residAng281 / headAng281;
                     if (g281 < 0.30f) g281 = 0.30f;
                     if (g281 > 1.50f) g281 = 1.50f;
+                }
+                // #282 — ACTUATOR OVERDRIVE (the #209 fix, finally applied).
+                // The camera integrates only a MEASURED fraction k of each
+                // commanded step (sViewK EMA; the 16:00 log measured
+                // kView=0.38-0.61) — commanding the raw residual therefore
+                // leaves the camera trailing a running enemy forever ("toc
+                // do bam aim cham … khong bat kip duoc dau dich"). Multiply
+                // by the reciprocal of the MEASURED k, clamped [1.0, 2.5].
+                // This compensates the ACTUATOR only — the aim point stays
+                // the real measured head (#250 intact, no prediction).
+                {
+                    float k282 = sViewK;
+                    if (!(k282 > 0.15f)) k282 = 0.15f;
+                    if (k282 > 1.f) k282 = 1.f;
+                    float od282 = 1.f / k282;
+                    if (od282 < 1.f) od282 = 1.f;
+                    if (od282 > 2.5f) od282 = 2.5f;
+                    g281 *= od282;
+                    if (g281 > 2.5f) g281 = 2.5f;
                 }
                 desYaw *= g281; desPit *= g281; desMag *= g281;
             }
@@ -2960,8 +3010,9 @@ static FFMeasSlot *sMeasFind(uint64_t ent) {
             // tick, unconditionally.
             if (stuck) sAimStuck = YES;
             int wroteRotDir = 0, wroteCnt = 0;
+            uint64_t rdAddr = lp.address + OFF_PLAYER_ROTATE_DIR;
+            float rd[3] = {0.f, 0.f, 0.f};
             if (cfg.aimRotateDirFallback) {
-                uint64_t rdAddr = lp.address + OFF_PLAYER_ROTATE_DIR;
                 // #281 — THE ROTDIR CHANNEL IS THE ONE THE ENGINE ACTUALLY
                 // INTEGRATES (see above), and it was being fed `dir` =
                 // normalize(tgt - aimSrc) — computed FROM the camera-read
@@ -2981,19 +3032,38 @@ static FFMeasSlot *sMeasFind(uint64_t ent) {
                 // from: correct even when the eye read is garbage. Same
                 // quat->forward math as _eyeFwd in FFGameReader.
                 float rqx = q[0], rqy = q[1], rqz = q[2], rqw = q[3];
-                float rd[3] = {
-                    2.f * (rqw * rqy + rqx * rqz),
-                    2.f * (rqy * rqz - rqw * rqx),
-                    1.f - 2.f * (rqx * rqx + rqy * rqy) };
+                rd[0] = 2.f * (rqw * rqy + rqx * rqz);
+                rd[1] = 2.f * (rqy * rqz - rqw * rqx);
+                rd[2] = 1.f - 2.f * (rqx * rqx + rqy * rqy);
                 float rl2 = sqrtf(rd[0] * rd[0] + rd[1] * rd[1] + rd[2] * rd[2]);
                 if (rl2 > 1e-3f) { rd[0] /= rl2; rd[1] /= rl2; rd[2] /= rl2; }
                 if ([mem write:rdAddr from:rd size:12]) wroteRotDir = 1;
             }
+            uint64_t cntAddr = lp.address + OFF_PLAYER_SETAIM_COUNT;
             if (cfg.aimBumpCount) {
-                uint64_t cntAddr = lp.address + OFF_PLAYER_SETAIM_COUNT;
                 uint64_t c = 0;
                 if ([mem readU64:cntAddr to:&c] &&
                     [mem writeU64:cntAddr val:c + 1]) wroteCnt = 1;
+            }
+            // #282 — WRITE BURST: WIN THE FRAME. In hip fire the game
+            // rewrites the aim rotation every frame from its own camera
+            // state (touch drag / recoil recovery), and our single write
+            // per aim tick lost that fight — the 16:00 log shows the field
+            // holding OUR exact value (readback ok) while the camera sat
+            // 8-13 deg away, frozen on 63 of 132 ticks: "cu dat dat kho
+            // vao dau". Three writes per tick make our command the live
+            // value most of the frame, so the camera integrates it instead
+            // of fighting it. Only while STEERING — the true pin (#281)
+            // writes nothing at all once the crosshair is on the head.
+            for (int wb282 = 0; wb282 < 2; wb282++) {
+                [mem write:aimAddr from:q size:16];
+                if (cfg.aimRotateDirFallback && wroteRotDir)
+                    [mem write:rdAddr from:rd size:12];
+                if (cfg.aimBumpCount && wroteCnt) {
+                    uint64_t c2 = 0;
+                    if ([mem readU64:cntAddr to:&c2])
+                        [mem writeU64:cntAddr val:c2 + 1];
+                }
             }
             // #163: the camera channel moved OUT of this block — it now
             // runs its own residual loop after canSkip (see below). The

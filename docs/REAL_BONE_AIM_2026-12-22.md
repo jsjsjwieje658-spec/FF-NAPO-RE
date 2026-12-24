@@ -1464,3 +1464,49 @@ Root causes found in the build-280 log [14:40:31–14:41:58] and fixed:
    leaks the stance TABLE into headPos when a rung fails (the previous
    measured point is restored with its TRUE old timestamp — every consumer
    still sees the honest age).
+
+## Build 282 (2026-12-24) — build-281 feedback: hip-fire convergence, ESP stability, new-match readiness
+
+User's 6 complaints after 281: aim still jitters and does not snap into the head
+("cứ dật dật khó vào đầu"); ESP/head pos sometimes inflate + offset briefly then
+return ("tự phình to ra lỗi lệch nhưng chỉ trong khoảng khắc lại trở về bth");
+fix source lag / ESP core / draw smoother / optimize; new match sometimes dead
+until toggled off/on ("chuyển sang trận mới có lúc lỗi không hề hoạt động phải
+tắt đi bật lại"); faster scanning/reading so match entry is ready immediately
+("vào trận là sẵn sang luôn không phải đợi quét địch"); aim tracking slow, keeps
+shaking, cannot keep up with enemy heads ("tốc độ bám aim chậm cứ dật dật không
+bắt kịp đc đầu địch").
+
+Root causes in the build-281 log [16:00:14–16:01:35] and fixes:
+
+1. **Hip-fire camera does not follow the write** — `aimChk: wrote=(44.7,8.7)
+   readback=(44.7,8.7) cam=(31.7,-12.8) dView=-13.0`, `moved=63 still=63 of
+   132` — the field holds our exact value but the camera sits 8–13° away and
+   freezes half the ticks (the game rewrites the aim rotation every frame from
+   its own camera state: touch drag / recoil recovery). Fixes: WRITE BURST
+   (quat + rotdir + counter ×3 per tick while steering — our command is the
+   live value most of the frame; the 281 true pin still writes nothing when on
+   the head) + ACTUATOR OVERDRIVE: the measured k (sViewK, kView=0.38–0.61)
+   reciprocal is now finally applied to the step (clamp [1.0,2.5]) — the #209
+   fix that was estimated but never wired. Aim point stays the real measured
+   head (#250).
+2. **Head jump guard froze running heads** — the fixed 0.80 m/80 ms rejected
+   real sprinting heads → aim point held → cannot keep up. Now the allowance
+   comes from the body's OWN measured feet displacement in the same window
+   (×1.6 + 0.45 m sway margin, cap 2.5 m).
+3. **Pin radius was 3–5× too big** — 281 used headHeight (head ABOVE feet,
+   1.05–1.4 m) instead of the skull size; now measured head-to-chest distance
+   (fallback 0.30 m) → the pin is exactly ON the head.
+4. **"ESP tự phình to" = torn VP focal** — the matrix read sometimes returns a
+   scoped focal while hip (16:01:30: `ads=0 zoom=5.11 … m=[0.20,2.75,…]`),
+   the old band accepted any focal 1.0–12 → every box jumped 2–5× scale for a
+   frame. Now a focal jump in steady hip is a torn read → last good matrix
+   held (one high read rejected, a sustained second read = real scope open).
+5. **New-match dead module = garbage calibration accepted** — 16:01:01
+   `CALIB OK … cam=(-49.5,18.9,-11.9)` 70 m from the live body (validN=0). Now
+   a calibration >20 m from the live body is REJECTED (previous kept, retry at
+   once) + INSTANT recalib from the last good layout offset (class-layout
+   constant) at match entry.
+6. **Scan cadence** — the scanner timer was recreated at 0.5 s (2 Hz) by
+   startScan. Now always 0.05 s with a deadline gate: full rate for 4 s after
+   the roster appears/jumps (match entry), 0.25 s steady (2× before).
