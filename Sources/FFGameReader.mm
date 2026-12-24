@@ -111,6 +111,8 @@ extern "C" void *memmem(const void *haystack, size_t haystackLen,
     CFAbsoluteTime _vpStaleAt;    // when the current streak of bad frames began
     CFAbsoluteTime _vpNextProbe;  // lazy probe retry clock (5 s)
     BOOL     _vpFailLogged;       // first-failure log only (no spam)
+    uint64_t _vpSeenNat286;       // #286 last GOOD native — survives the 1.5 s drop
+    uint32_t _vpSeenOff286;       // #286 last GOOD offset — fast re-acquire slot
     // #105: live camera eye — managed transform for posExt WORLD walk,
     // frozen-eye detection, derived axis eye from the local aim quat.
     uint64_t _camTrM;
@@ -2355,11 +2357,15 @@ static BOOL FFVPish(const float *m) {
                     (m[1]*wp.x + m[5]*wp.y + m[9]*wp.z + m[13]) / pw * (_screenH * 0.5f);
                 if (isfinite(px) && isfinite(py)) return YES;
             }
-            // #144: lobby/empty edge — no alive enemy to project.
-            // Accept the matrix structurally (FFVPish + non-junk
+            // #144/#286: no alive enemy projects in front YET — the
+            // scope camera swap window, a lobby, or the enemies simply
+            // standing elsewhere in the frame. Accept the matrix
+            // structurally (FFVPish + focal band + non-junk
             // translation), exactly as the per-frame validation does,
-            // instead of dead-ending the probe and leaving the
-            // matrix unprobeable (ESP blank).
+            // instead of dead-ending the probe and leaving the matrix
+            // unprobeable for ~2 s (285 log: "no usable matrix yet").
+            // A structurally-sound scoped matrix IS the scoped matrix —
+            // the enemy test is an extra confirmation, not a gate.
             float tl = m[12]*m[12] + m[13]*m[13] + m[15]*m[15];
             return (tl < 1e12f);
         }
@@ -2437,6 +2443,50 @@ static BOOL FFVPish(const float *m) {
     uint32_t pref[] = {0xD8, 0xC0, 0x100, 0x110, 0x118, 0x120,
                        0x128, 0x130, 0x140, 0x150, 0x160, 0x180, 0x30C};
 
+    // #286 — FAST KNOWN-SLOT RE-ACQUISITION. On a scope camera swap
+    // the native object can be re-created at the SAME slot with the
+    // SAME offset (285 log: `VP matrix @camMain+0x100` every time) —
+    // but the full usable() gauntlet (center-framing + enemy
+    // agreement + box heights) rejects the true matrix for ~2 s
+    // ("VP probe: no usable matrix yet") and the ESP is dark for
+    // exactly that long. If the last known slot still holds a
+    // structurally sound matrix, take it back immediately — the
+    // per-frame validation then owns it again. This runs BEFORE the
+    // slow preferred-offset pass, so a swap is repaired in ~1 frame.
+    {
+        // #286 — the remembered slot (survives the 1.5 s drop that zeroes
+        // _vpOff): the swap re-creates the camera object at the SAME
+        // address+offset, so read THAT slot first.
+        uint64_t fNat = _vpSeenNat286 ? _vpSeenNat286 : nats[0];
+        uint32_t fOff = _vpSeenOff286 ? _vpSeenOff286 : _vpOff;
+        if (fNat >= 0x100000000ULL && fNat <= 0x800000000ULL &&
+            fOff != 0 && fOff < 0x1000) {
+            float mk[16];
+            BOOL okk = YES;
+            for (int i = 0; i < 16; i++) {
+                if (![mem readFloat:fNat + fOff + (uint64_t)i * 4
+                                 to:&mk[i]]) { okk = NO; break; }
+            }
+            if (okk && FFVPish(mk)) {
+                float r1k = sqrtf(mk[1]*mk[1] + mk[5]*mk[5] + mk[9]*mk[9]);
+                BOOL shapeOKk = (r1k >= 1.30f && r1k <= 9.5f &&
+                                 fabsf(mk[15]) >= 1.5f &&
+                                 isfinite(mk[12]) && isfinite(mk[13]) &&
+                                 isfinite(mk[15]));
+                if (shapeOKk) {
+                    _vpNat = fNat;
+                    _vpOff = fOff;
+                    _vpOK = YES;
+                    _vpSeenNat286 = fNat;
+                    _vpSeenOff286 = fOff;
+                    [self log:[NSString stringWithFormat:
+                        @"VP matrix @0x%llX+0x%X (m0=%.2f m5=%.2f m11=%.2f m15=%.2f) [fast re-acquire]",
+                        (unsigned long long)fNat, fOff, mk[0], mk[5], mk[11], mk[15]]];
+                    return;
+                }
+            }
+        }
+    }
     if (!_vpD8Logged && (nats[0] < 0x100000000ULL || nats[0] > 0x800000000ULL)) {
         _vpD8Logged = YES;
         [self log:@"VP p1: natA invalid (camMgr+0x18→+0x10 chain)"];
@@ -2470,6 +2520,8 @@ static BOOL FFVPish(const float *m) {
                 _vpNat = nats[ni];
                 _vpOff = pref[pi];
                 _vpOK = YES;
+                _vpSeenNat286 = nats[ni];
+                _vpSeenOff286 = pref[pi];
                 [self log:[NSString stringWithFormat:
                     @"VP matrix @%s+0x%X (m0=%.2f m5=%.2f m11=%.2f m15=%.2f)",
                     tags[ni], pref[pi], m[0], m[5], m[11], m[15]]];
@@ -2770,6 +2822,29 @@ static BOOL FFVPish(const float *m) {
     for (int i = 0; i < 16; i++) {
         if (![mem readFloat:_vpNat + _vpOff + (uint64_t)i * 4 to:&m[i]]) { ok = NO; break; }
     }
+    // #286 — SEQLOCK: read the matrix TWICE back to back. The game
+    // rewrites these 16 floats EVERY frame; a single read can straddle
+    // that write (half old, half new) and produce a matrix that passes
+    // every per-element check but projects garbage — boxes drawn metres
+    // off the enemy then normal again next frame ("vẽ lệch hẳn khỏi
+    // ng địch xong lại bth"), or boxes collapsing to zero height for a
+    // frame ("ẩn hiện dật dật"). Two identical reads prove the matrix
+    // was not being written mid-read; a difference means it was — keep
+    // the last good matrix instead (the !ok path below holds it).
+    if (ok) {
+        float mB286[16];
+        BOOL okB286 = YES;
+        for (int i = 0; i < 16; i++) {
+            if (![mem readFloat:_vpNat + _vpOff + (uint64_t)i * 4 to:&mB286[i]]) { okB286 = NO; break; }
+        }
+        if (!okB286) {
+            ok = NO;
+        } else {
+            for (int i = 0; i < 16; i++) {
+                if (m[i] != mB286[i]) { ok = NO; break; }   // torn read
+            }
+        }
+    }
     if (!ok) {
         // #152: transient read fail → same zoom treatment as the probe-gap
         // branch (scoped keeps the latched zoom, not hip).
@@ -2784,8 +2859,14 @@ static BOOL FFVPish(const float *m) {
     }
     // ---- focal tracking ----
     float r1 = sqrtf(m[1] * m[1] + m[5] * m[5] + m[9] * m[9]);
-    _scopeFocalLive = NO;
+    // #286 — a torn frame must not poison the scope/zoom learning
+    // below: a garbage-but-plausible r1 taught _tanH/_tanHScope wrong
+    // values mid-transition (the ring/box scale wandered for seconds).
+    // Focal tracking runs only on a structurally sane focal.
+    BOOL r1Sane286 = (isfinite(r1) && r1 > 0.9f && r1 < 13.f);
     float wantZ = 1.f;   // Zoom derived from the matrix; latched for gaps.
+    if (r1Sane286) {
+    _scopeFocalLive = NO;
     if (r1 > 1.35f && r1 < 1.95f) {
         _vpHipM5 = r1;
         float th = 1.f / r1;
@@ -2830,6 +2911,7 @@ static BOOL FFVPish(const float *m) {
     float k = (wantZ > _adsZ) ? 0.45f : 0.22f;
     _adsZ += (wantZ - _adsZ) * k;
     if (fabsf(_adsZ - 1.f) < 0.004f) _adsZ = 1.f;
+    }   // #286 r1Sane286 — end of focal tracking
     // #150: 10 s heartbeat — a state dump that answers "where is the aim
     // steered and how is ESP drawn" at a glance. Throttled by object state
     // (not a static) so the log cadence is honest even if frames drop.
@@ -2891,6 +2973,7 @@ static BOOL FFVPish(const float *m) {
     // on scope open — the #155 rule stays intact).
     static float sR1Prev282 = 0.f;
     static int sR1HighRun282 = 0;
+    static int sHipRun286 = 0;   // consecutive hip-band reads (scope CLOSE)
     BOOL hipSteady282 = (!_adsActive && !(now - _scopeLatchAt < 0.6f));
     BOOL focalTorn282 = NO;
     if (!vpShapeOK || !(r1v > 0.f)) {
@@ -2901,6 +2984,39 @@ static BOOL FFVPish(const float *m) {
         if (sR1HighRun282 <= 1) focalTorn282 = YES;
     } else if (r1v <= 2.05f) {
         sR1HighRun282 = 0;
+    }
+    // #286 — while the VP is STALE a high focal is a scope transition,
+    // not a torn read: the guard must not reject the re-acquisition
+    // (log 285: `staleWhy=2` all through scope flips). A healthy VP
+    // keeps the #282 behaviour exactly.
+    if (_vpStale) focalTorn282 = NO;
+    // #286 — SCOPE-CLOSE TOLERANT ACCEPTANCE. The mirror of the #282
+    // guard: the 285 log flipped zoom off/on constantly (Z=3.32 want=
+    // 1.00 …) and the old code accepted any focal in [1,12] the instant
+    // one frame looked right — a single mid-transition read re-anchored
+    // the projection for a frame ("vẽ lệch"). While the scope is (or
+    // just was) active, the matrix must show the HIP BAND for two
+    // consecutive reads before it is adopted as hip — one transitional
+    // hip-looking read is treated as junk (the hold path below keeps
+    // the scoped matrix for that frame).
+    // #286 — judged from the FOCAL HISTORY only, never the ADS flag:
+    // the 285 log proved the flag sticks at ads=1 while the view is hip
+    // ("adsEdge: ads=1 … unchanged (no camera swap)" every few
+    // seconds) — gating on it would blank a healthy hip matrix. The
+    // focal history is pure measurement: previous accepted focal in
+    // the scoped band + a hip-band read now = scope CLOSE in progress.
+    BOOL hipTrans286 = NO;
+    if (vpShapeOK && r1v >= 0.98f && r1v <= 2.05f) {
+        if (sR1Prev282 > 2.05f) {
+            // focal just dropped out of the scoped band — require 2
+            // consecutive hip reads before adopting (scope CLOSE)
+            sHipRun286++;
+            if (sHipRun286 <= 1) hipTrans286 = YES;
+        } else {
+            sHipRun286 = 0;   // steady hip (or flag-only flap): accept
+        }
+    } else {
+        sHipRun286 = 0;
     }
     // #285 — A FROZEN-BUT-WELL-FORMED MATRIX IS DEAD, NOT HEALTHY.
     // Clearing the VP on every camera re-probe is gone now (it blanked
@@ -2951,20 +3067,48 @@ static BOOL FFVPish(const float *m) {
         }
     }
     BOOL vpJunk = (!vpShapeOK || r1v < 1.00f || r1v > 12.0f || focalTorn282 ||
-                   vpFrozen285 ||
+                   hipTrans286 || vpFrozen285 ||
                    !isfinite(m[12]) || !isfinite(m[13]) || !isfinite(m[15]) ||
                    fabsf(m[12]) > 1e6f || fabsf(m[13]) > 1e6f);
+    // #286 — ACQUIRE-WHILE-STALE: when the VP is already stale (a
+    // scope camera swap) the strict "transition" guards above would
+    // reject the REAL new matrix for a frame or two — the 285 log
+    // showed `VP probe: no usable matrix yet` for ~2 s after every
+    // flip, and the ESP was dark the whole time. While stale, accept
+    // any structurally sound matrix immediately (shape + finite + focal
+    // band) — the per-frame rules take back over on the next frame.
+    BOOL acquire286 = NO;
+    if (vpJunk && _vpStale && vpShapeOK && !vpFrozen285 &&
+        r1v >= 1.00f && r1v <= 12.0f &&
+        isfinite(m[12]) && isfinite(m[13]) && isfinite(m[15]) &&
+        fabsf(m[12]) < 1e6f && fabsf(m[13]) < 1e6f) {
+        acquire286 = YES;
+    }
     if (!vpJunk) sR1Prev282 = r1v;
-    if (!vpJunk) {
+    if (!vpJunk || acquire286) {
         memcpy(_vpCur, m, sizeof(_vpCur));
         _vpStale = NO;
         _vpStaleAt = 0;
         _vpGoodAt = now;
+        _vpSeenNat286 = _vpNat;      // #286 — remember the live slot
+        _vpSeenOff286 = _vpOff;
+        if (acquire286) {
+            static CFAbsoluteTime sAcqLog286 = 0;
+            if (now - sAcqLog286 > 3.0) {
+                sAcqLog286 = now;
+                [self log:@"VP re-acquired (scope transition) — boxes back"];
+            }
+        }
         return;
     }
-    if (_vpGoodAt > 0 && now - _vpGoodAt < 0.40) {
-        // hold the last good matrix — never flip the ESP onto a
-        // focal-less path for a single bad frame
+    if (_vpGoodAt > 0 && now - _vpGoodAt < 1.00) {
+        // #286 — hold the last good matrix for 1.0 s (was 0.40 s):
+        // a scope camera swap junked the read for 0.4-1.5 s and the
+        // old window expired INSIDE the swap, flipping every box to
+        // the dead projection ("ẩn hiện dật dật"). The held matrix
+        // keeps the boxes drawn at their true place until the new
+        // camera's matrix is acquired (acquire286 above — usually
+        // within 1-2 frames now).
         _vpStale = NO;
         return;
     }
@@ -3134,15 +3278,43 @@ static BOOL FFVPish(const float *m) {
     // resolution itself changes). The same constant feeds the drawn ring
     // (FFOverlay) AND the aim lock cone (FFCheat fovPx), so what the
     // user sees is exactly what the aimbot gates on.
+    // #286 — THE LATCH IS VALIDATED AND THEN IMMUTABLE FOR THE MATCH.
+    // The 285 log shrank the ring MID-FIGHT: "Aim scan … fov=100px"
+    // (17:51:13) → "fov=63px" (17:51:18) — the first latch had formed
+    // from a SCOPED read (fy≈568 ⇒ r≈100px) and later re-formed at the
+    // true hip focal (fy≈358 ⇒ r≈63px), a 37 % visible ring collapse
+    // in the middle of play (user: "fix fov không bao giờ bị biến
+    // đổi trong quá trình chơi"). Now a latch forms ONLY from a read
+    // that (a) the matrix itself calls HIP (effectiveZoom ≤ 1.02) and
+    // (b) has hip square-pixel geometry — r1 inside the hip band
+    // [1.35,1.95] AND fx ≈ fy (hip log: r0=0.97 → 357px, r1=1.73 →
+    // 358px; a scoped matrix scales r1 far more than r0 and fails
+    // both). Once formed it NEVER changes again in this match — a
+    // resolution re-form requires the new bounds to hold >2 s (a
+    // one-frame layout blip during a scope swap no longer re-opens
+    // the latch). The latched value persists across matches (file
+    // statics), so match 2+ starts with the correct radius on frame 0.
     static float sHipFy = 0.f, sHipW = 0.f, sHipH = 0.f;
-    if (fabsf(w - sHipW) > 1.f || fabsf(h - sHipH) > 1.f) {
-        sHipFy = 0.f; sHipW = w; sHipH = h;   // resolution changed → re-latch once
+    static CFAbsoluteTime sResChangedAt = 0;
+    if (sHipW <= 0.f) { sHipW = w; sHipH = h; }   // first call: adopt the resolution
+    BOOL resChanged286 = (fabsf(w - sHipW) > 1.f || fabsf(h - sHipH) > 1.f);
+    if (resChanged286) {
+        if (sResChangedAt == 0) sResChangedAt = CFAbsoluteTimeGetCurrent();
+        if (CFAbsoluteTimeGetCurrent() - sResChangedAt > 2.0) {
+            // a REAL, sustained resolution change → re-latch once
+            sHipFy = 0.f; sHipW = w; sHipH = h; sResChangedAt = 0;
+        }
+    } else {
+        sResChangedAt = 0;
     }
     if (sHipFy <= 1.f) {
         float fx = 0.f, fy = 0.f;
-        if ([self cameraFocalX:&fx y:&fy] && fy > 1.f) {
-            float zoom = [self effectiveZoom];
-            sHipFy = (zoom > 1.02f) ? (fy / zoom) : fy;   // scoped first read → normalise ONCE
+        BOOL hipNow286 = (_vpOK && !_vpStale && [self effectiveZoom] <= 1.02f);
+        if (hipNow286 && [self cameraFocalX:&fx y:&fy] && fy > 1.f && fx > 1.f) {
+            float r1h = (h > 1.f) ? (fy * 2.f / h) : 0.f;   // implied |row1|
+            BOOL hipGeo = (r1h > 1.35f && r1h < 1.95f) &&
+                          fabsf(fx - fy) < 0.25f * MIN(fx, fy);
+            if (hipGeo) sHipFy = fy;   // validated hip read → latch, once
         }
     }
     if (sHipFy > 1.f) {

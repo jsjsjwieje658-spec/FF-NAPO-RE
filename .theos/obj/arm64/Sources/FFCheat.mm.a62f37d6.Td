@@ -62,7 +62,10 @@
   /home/user/theos/sdks/iPhoneOS14.5.sdk/usr/include/mach-o/compact_unwind_encoding.modulemap \
   /home/user/theos/sdks/iPhoneOS14.5.sdk/usr/include/mach-o/dyld.modulemap \
   Sources/FFCore.h Sources/FFGame.h Sources/FFGameReader.h \
-  Sources/FFMemory.h Sources/FFConfig.h Sources/FFOffsets.h
+  Sources/FFMemory.h Sources/FFConfig.h Sources/FFAimCore.h \
+  Sources/FFFeatures.h Sources/FFBoneSolver.h Sources/FFManaged.h \
+  Sources/FFOffsets.h Sources/FFAim.h Sources/FFAimMath.h \
+  Sources/FFBone.h
 
 /home/user/theos/Prefix.pch:
 
@@ -200,4 +203,18 @@ Sources/FFMemory.h:
 
 Sources/FFConfig.h:
 
+Sources/FFAimCore.h:
+
+Sources/FFFeatures.h:
+
+Sources/FFBoneSolver.h:
+
+Sources/FFManaged.h:
+
 Sources/FFOffsets.h:
+
+Sources/FFAim.h:
+
+Sources/FFAimMath.h:
+
+Sources/FFBone.h:

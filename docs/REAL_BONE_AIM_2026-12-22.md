@@ -1650,3 +1650,73 @@ Fixes (build 285):
    WHILE the live local body moved >2 m = dead camera object's leftover →
    junk → stale → re-probe. A standing player with a still camera is
    never flagged (the body must have moved).
+
+## Build 286 (ESP blink + box offset — "fix lỗi triệt để")
+
+User on build 285: "Fix esp cứ ẩn hiện dật dật esp còn có lúc vẽ lệch hẳn khỏi
+ng địch xong lại bth fix lỗi triệt để". Build-285 log [17:51:13–17:52:31] proved
+the 285 eye fixes (VP eye 1.3–3.0 m from body on every sample, aim converges
+err=0.0–0.4deg) and exposed the exact mechanisms behind BOTH remaining defects.
+
+Root causes found (each maps to specific log lines):
+1. TORN VP MATRIX READS — the 16 floats were read one by one; the game
+   rewrites them every frame, so a read could straddle the write and yield a
+   matrix that passes every per-element check but projects garbage → boxes
+   drawn metres off the enemy for a frame ("vẽ lệch hẳn khỏi ng địch xong
+   lại bth") or collapsing to zero height ("ẩn hiện dật dật").
+2. BOX BUILT FROM FEET, DOT AT HEAD — the box top was feet+topH while the
+   dot was the projected measured head; when the feet read lagged/glitched
+   (running, stance change, respawn) the box sat off the real head — log:
+   dot=(16,7)px / (7,-19)px (dot 16–19 px above the box top).
+3. VP BLACKOUT ON SCOPE TRANSITIONS — "VP: matrix lost for 1.5 s →
+   re-probing" + "VP probe: no usable matrix yet" ~2 s dark on scope
+   open/close; the 400 ms hold expired INSIDE the camera swap; every
+   behind-camera enemy was mislabeled "tiny" and served by the 0.25 s latch
+   ("tiny=13 oob=1 … why=2" while the fight was on screen).
+4. SMOOTH-GLIDE ACROSS ZOOM CHANGES — FFESPBoxSmooth eased every box toward
+   its new rect; on a scope change the true box JUMPS, so the whole set
+   visibly glided across the screen ("dật dật" + "vẽ lệch").
+5. FOV RING LATCH GARBAGE — the latch formed from whatever focal it first
+   saw: log shows fov=100px (scoped focal ≈568) → fov=63px (hip ≈358)
+   mid-match — a 37 % visible ring collapse, violating "fix fov không bao
+   giờ bị biến đổi trong quá trình chơi".
+
+Fixes (Sources/FFGameReader.mm + Sources/FFOverlay.mm):
+- SEQLOCK double-read of the VP matrix in beginFrameVP — two back-to-back
+  reads must match bit-for-bit; a difference = torn write → the last good
+  matrix is held (kills offset-frames and zero-height-frames).
+- Head-anchored box as the PRIMARY path: when a fresh measured head exists
+  (ffLastHeadFor, <1.2 s) the box TOP is the projected measured head and
+  the bottom is head minus this body's measured height (feet span / stance
+  height / 1.62 fallback). Feet path only when no measurement exists. The
+  dot now sits ON the box top by construction.
+- Zoom-change snap: when effectiveZoom moves >0.04 between frames every box
+  snaps to its new rect instead of gliding (scope transitions).
+- Genuine exit vs hiccup classification: the (-9999,-9999) behind-camera
+  sentinel with a HEALTHY VP = clean instant vanish (latch cleared, oob++);
+  non-finite reads / stale-VP frames = hiccup → latch grace (now 0.5 s).
+  Sub-2px with healthy VP = genuinely far → clean clear. Exits still vanish
+  instantly (no delayed disappearance, no edge ghosts).
+- VP blackout eliminated: last-good hold 0.40 → 1.0 s (covers a full
+  camera swap); "acquire-while-stale" accepts any structurally sound matrix
+  immediately during swaps ("VP re-acquired (scope transition) — boxes
+  back"); probeVP re-acquires the REMEMBERED last-good slot first
+  (survives the 1.5 s drop via _vpSeenNat286/_vpSeenOff286, log "[fast
+  re-acquire]"); scoped matrices accepted structurally in usable() when no
+  enemy sample projects in front yet.
+- Scope-transition guards made measurement-only: torn-focal guard bypassed
+  while stale (it was rejecting the re-acquisition, staleWhy=2); new
+  scope-CLOSE rule — focal dropping from the scoped band requires two
+  consecutive hip reads before adoption, judged from the focal HISTORY
+  only (the ADS flag sticks at ads=1 while hip — never gate on it); focal
+  tracking/zoom learning skipped for torn focals (r1Sane286 guard).
+- FOV ring: the hip focal latch now forms ONLY from a validated hip read
+  (effectiveZoom ≤1.02, r1 inside the hip band [1.35,1.95], fx ≈ fy —
+  square-pixel geometry) and is IMMUTABLE for the match; a resolution
+  re-form needs the new bounds stable >2 s. The latch persists across
+  matches, so the ring (drawn AND the aim lock cone — same function) has
+  one constant pixel radius per user setting, forever.
+
+Expected in the next log: dot=(0,0)px offsets, no "VP: matrix lost" windows,
+no tiny=13 behind-camera miscounts, fov= constant across the whole session,
+boxes steady through scope open/close.

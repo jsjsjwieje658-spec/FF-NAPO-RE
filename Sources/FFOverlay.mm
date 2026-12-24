@@ -180,6 +180,16 @@ CGPoint FFESPProject(FFGameReader *reader, FFVector3 w, CGFloat VW, CGFloat VH);
 typedef struct { uint64_t ad; FFESPBox b; CFAbsoluteTime at; } FFESPLatch;
 static FFESPLatch sBoxLatch[32];
 static int sBoxLatchN = 0;
+// #286 — ZOOM-CHANGE SNAP. The smoother eases a box toward its new
+// rect — right for 1-2 px projection jitter, WRONG for a scope
+// change, where every box legitimately JUMPS to its new zoomed
+// position: the ease made the whole set glide across the screen for
+// several frames ("vẽ lệch hẳn khỏi ng địch xong lại bth"). When
+// the effective zoom changes between frames, every box SNAPS instead
+// of gliding. Set once per frame in update_data, consumed by
+// FFESPBoxSmooth.
+static float sEspZoomPrev286 = 1.f;
+static BOOL  sEspZoomSnap286 = NO;
 
 static FFESPLatch *FFESPLatchFor(uint64_t ad, BOOL create) {
     FFESPLatch *freeS = NULL;
@@ -195,7 +205,12 @@ static BOOL FFESPBoxLatchTake(uint64_t ad, CFAbsoluteTime now, FFESPBox *out) {
     FFESPLatch *l = FFESPLatchFor(ad, NO);
     // #278 — blink window 0.35 → 0.25 s: the latch exists for a PROJECTION
     // HICCUP on a visible enemy, not to keep a box alive after it left.
-    if (!l || l->ad != ad || (now - l->at) > 0.25) return NO;
+    // #286 — 0.25 → 0.5 s: a scope-swap hiccup can junk the projection
+    // for ~0.5 s; the latch now covers it so a visible box never
+    // blinks out. Genuine exits are unaffected — the sentinel/oob paths
+    // CLEAR the latch instantly (they do not serve it), so "gone
+    // means gone" is preserved exactly.
+    if (!l || l->ad != ad || (now - l->at) > 0.5) return NO;
     *out = l->b;
     return YES;
 }
@@ -211,6 +226,7 @@ static void FFESPBoxLatchPut(uint64_t ad, FFESPBox b, CFAbsoluteTime now) {
     l->ad = ad; l->b = b; l->at = now;
 }
 static void FFESPBoxSmooth(uint64_t ad, FFESPBox *b, CFAbsoluteTime now) {
+    if (sEspZoomSnap286) return;   // #286 — scope change: snap, never glide
     FFESPLatch *l = FFESPLatchFor(ad, NO);
     if (!l || l->ad != ad || (now - l->at) > 1.2) return;
     float ocx = l->b.x + l->b.width * 0.5f, ocy = l->b.y + l->b.height * 0.5f;
@@ -701,6 +717,13 @@ CGPoint FFESPHipProject(FFGameReader *reader, FFVector3 w,
     // #95: W2S target = LIVE view bounds (portrait over our app,
     // landscape over FF) — init-time max/min was always-landscape.
     if (VW > 1 && VH > 1) [reader setScreenW:(float)VW h:(float)VH];
+    {   // #286 — zoom-change detection (drives the box snap above).
+        // Must sit AFTER `reader` exists (the compile error when this
+        // sat at the top of the method resolved `reader` to read()).
+        float zNow286 = [reader effectiveZoom];
+        sEspZoomSnap286 = (fabsf(zNow286 - sEspZoomPrev286) > 0.04f);
+        sEspZoomPrev286 = zNow286;
+    }
     // Validate the VP matrix against the CURRENT screen size, not the
     // previous frame's.
     [reader beginFrameVP];
@@ -762,7 +785,42 @@ CGPoint FFESPHipProject(FFGameReader *reader, FFVector3 w,
                  p.worldPos.z == 0.f) ||
                 !isfinite(p.worldPos.x) || !isfinite(p.worldPos.y) ||
                 !isfinite(p.worldPos.z);
-            if (!feetDead283) {
+            // #286 — THE BOX IS ANCHORED ON THE REAL MEASURED HEAD.
+            // User (build 285): "esp còn có lúc vẽ lệch hẳn khỏi ng
+            // địch xong lại bth". The old primary path built the box
+            // from the FEET read (+ a derived top height) while the DOT
+            // was drawn at the measured head — whenever the feet read
+            // lagged or glitched (running, stance change, respawn
+            // wave) the BOX sat visibly off the enemy's real head and
+            // snapped back when the read recovered (285 log: dot=
+            // (16,7)px / (7,-19)px — the dot 16-19 px above the box
+            // top, i.e. the box drawn below the real head). The
+            // measured head is the authoritative coordinate (the aim
+            // steers at exactly it — the user's standing rule), so the
+            // box TOP is now the projected measured head and the bottom
+            // is the head minus THIS body's own measured height. No
+            // fresh measurement → the old feet path takes over. Real
+            // measured entries only; nothing fabricated.
+            FFVector3 lh286 = {0.f, 0.f, 0.f};
+            float la286 = 999.f;
+            BOOL haveHead286 = [reader ffLastHeadFor:p.address head:&lh286
+                                              ageS:&la286] && la286 < 1.2f &&
+                               isfinite(lh286.x) && isfinite(lh286.y) &&
+                               isfinite(lh286.z);
+            if (haveHead286) {
+                float hh286 = 0.f;
+                float feetDy286 = lh286.y - p.worldPos.y;
+                if (!feetDead283 && feetDy286 > 0.35f && feetDy286 < 2.4f) {
+                    hh286 = feetDy286;               // feet+head agree: real span
+                } else if (p.headHeight > 0.3f && p.headHeight < 2.4f) {
+                    hh286 = p.headHeight;            // measured stance height
+                } else {
+                    hh286 = 1.62f;                   // standing fallback constant
+                }
+                h = FFESPProject(reader, lh286, VW, VH);
+                FFVector3 bot286 = { lh286.x, lh286.y - hh286, lh286.z };
+                f = FFESPProject(reader, bot286, VW, VH);
+            } else if (!feetDead283) {
                 f = FFESPProject(reader, p.worldPos, VW, VH);
                 FFVector3 top = p.worldPos;
                 // #275 — SMART BOX TOP: the REAL measured head when a fresh one
@@ -801,22 +859,43 @@ CGPoint FFESPHipProject(FFGameReader *reader, FFVector3 w,
                 f = FFESPProject(reader, bot283, VW, VH);
             }
             FFESPBox bLat;
-            // #278 — a projection hiccup (behind the camera / torn read)
-            // keeps the last good box for 0.25 s — but the moment the
-            // latch can no longer serve it, the entry is CLEARED so no
-            // ghost rect can come back (user: "lúc ra khỏi khung hình …
-            // một tí sau mới biến mất" — gone means gone).
+            // #286 — CLASSIFY THE FAILURE. w2sX refuses a point BEHIND
+            // the camera with the finite sentinel (−9999,−9999) — that
+            // is a GENUINE exit (the enemy is not on screen) and must
+            // vanish INSTANTLY (user: "vanish cleanly … no delayed
+            // disappearance"). Only a non-finite coordinate (a torn
+            // read) is a HICCUP worth the latch grace. Before this,
+            // every behind-camera enemy was counted "tiny" and served
+            // by the latch — boxes lingered after leaving and the tiny
+            // counter read 13 while the enemies were genuinely behind
+            // the view (285 log: "tiny=13 oob=1 … why=2"). The
+            // sentinel is trusted only while the VP itself is HEALTHY;
+            // during a stale window the sentinel may be garbage, so the
+            // latch covers it instead (no blink during scope swaps).
+            BOOL vpHealthy286 = [reader vpOK] && ![reader vpIsStale];
+            BOOL hSent286 = (h.x <= -9990.f || h.y <= -9990.f);
+            BOOL fSent286 = (f.x <= -9990.f || f.y <= -9990.f);
             BOOL projBad = !isfinite(h.x) || !isfinite(h.y) ||
                            !isfinite(f.x) || !isfinite(f.y);
-            if (projBad) {
+            if (hSent286 || fSent286 || projBad) {
+                if (FFESPRebuildFromHead(reader, p, VW, VH, tUp0, _scratch, boxP)) {
+                    espGrace++;
+                    continue;
+                }
+                if (vpHealthy286 && (hSent286 || fSent286)) {
+                    // genuine exit (behind the camera, matrix trusted) →
+                    // clean, instant vanish
+                    FFESPBoxLatchClear(p.address);
+                    espOob++;
+                    continue;
+                }
                 if (FFESPBoxLatchTake(p.address, tUp0, &bLat)) {
                     [_scratch append:bLat];
                     [boxP addObject:p];
                     espGrace++;
                 } else {
                     // #279 — keep the latch: a torn projection read is
-                    // not an exit (only the oob path clears — the enemy's
-                    // head genuinely left the viewport).
+                    // not an exit (only the genuine-exit paths clear).
                     espNonFinite++;
                 }
                 continue;
@@ -834,6 +913,17 @@ CGPoint FFESPHipProject(FFGameReader *reader, FFVector3 w,
                 // #279 — feet garbage: try the head-anchored rebuild first.
                 if (FFESPRebuildFromHead(reader, p, VW, VH, tUp0, _scratch, boxP)) {
                     espGrace++;
+                    continue;
+                }
+                // #286 — a sub-2px projection with a HEALTHY matrix means
+                // the enemy is genuinely far away (or right at the
+                // behind-camera edge) — nothing to draw, and nothing to
+                // hold either: clear cleanly. While the matrix is
+                // STALE the tiny read may itself be the glitch → serve
+                // the latch (no blink during scope transitions).
+                if (vpHealthy286 && isfinite(bh) && bh < 2.f) {
+                    FFESPBoxLatchClear(p.address);
+                    espTiny++;
                     continue;
                 }
                 if (FFESPBoxLatchTake(p.address, tUp0, &bLat)) {
