@@ -1544,6 +1544,8 @@ static void FFFloatLine(FFMemory *mem, uint64_t addr, const char *tag, char *out
     _camNat = 0;
     _camPosOff = 0;
     _camTrM = 0;
+    _camMgr = 0;   // #283 — re-walk the whole chain, not just the native
+    _camObj = 0;
     _camPoseOK = NO;
     _camEyeStale = NO;
     _eyeFwdOK = NO;
@@ -1587,8 +1589,40 @@ static void FFFloatLine(FFMemory *mem, uint64_t addr, const char *tag, char *out
                 uint64_t nat = 0;
                 [mem read:cTr + OFF_MANAGED_CACHED_PTR to:&nat size:8];
                 if (nat > 0x100000000ULL && nat < 0x800000000ULL) {
-                    camNat = nat;
-                    _camTrM = cTr;   // #105: posExt walk → WORLD eye
+                    // #283 — A NATIVE WHOSE POSITION IS OFF THE LIVE BODY
+                    // IS NOT THE CAMERA. The chain walk used to accept the
+                    // first plausible pointer — after a match change that
+                    // was the previous match's FREED camera native (16:26
+                    // log: Cnat=0x285F3DA10, position frozen 118 m from the
+                    // body). Prove the candidate against the live body
+                    // before accepting it: one 12-byte read at the known
+                    // class-layout offset. A native that fails is skipped
+                    // and the next controller candidate is tried; when the
+                    // body is unknown or the read fails, behavior is
+                    // unchanged.
+                    BOOL natOK283 = YES;
+                    int chkOff283 = (sGoodOff282 > 0) ? sGoodOff282 : 0x58;
+                    if (_localPlayer) {
+                        FFVector3 lbN283 = [self readWorldPos:_localPlayer];
+                        if (isfinite(lbN283.x) && isfinite(lbN283.y) &&
+                            isfinite(lbN283.z) &&
+                            !(lbN283.x == 0 && lbN283.y == 0 && lbN283.z == 0)) {
+                            float pc283[3] = {0, 0, 0};
+                            if ([mem read:nat + (uint64_t)chkOff283
+                                       to:pc283 size:12] &&
+                                FFValidTripletW(pc283[0], pc283[1], pc283[2])) {
+                                float nx = pc283[0] - lbN283.x,
+                                      ny = pc283[1] - lbN283.y,
+                                      nz = pc283[2] - lbN283.z;
+                                if (sqrtf(nx*nx + ny*ny + nz*nz) > 25.f)
+                                    natOK283 = NO;   // dead/freed camera object
+                            }
+                        }
+                    }
+                    if (natOK283) {
+                        camNat = nat;
+                        _camTrM = cTr;   // #105: posExt walk → WORLD eye
+                    }
                 }
             }
         }
@@ -1816,12 +1850,34 @@ static void FFFloatLine(FFMemory *mem, uint64_t addr, const char *tag, char *out
                       dz3 = cam[2] - lb282b.z;
                 float dcb282b = sqrtf(dx3*dx3 + dy3*dy3 + dz3*dz3);
                 if (dcb282b > 20.f) {
-                    [self log:[NSString stringWithFormat:
-                        @"CALIB REJECTED: cam=(%.1f,%.1f,%.1f) is %.1fm from "
-                        @"the live body — keeping previous calibration, "
-                        @"retrying at once",
-                        cam[0], cam[1], cam[2], dcb282b]];
-                    _lastCalibAt = 0;   // retry immediately, no throttle
+                    // #283 — THE REJECTION MUST RE-RESOLVE THE CAMERA, NOT
+                    // RETRY THE SAME DEAD CHAIN. The 16:26 log ran try
+                    // 302..341 in 12 s — every one re-resolving the same
+                    // freed Cnat=0x285F3DA10 and reading the previous
+                    // match's frozen camera position (-49.5,18.9,-11.9) —
+                    // while `off=0x0 calib=0` left every position read and
+                    // the aim eye dead. A camera native whose position is
+                    // off the live body is NOT the camera: drop the WHOLE
+                    // chain (manager/object/transform/native) so the next
+                    // calibrate re-walks it from the live match, retry at a
+                    // bounded 0.5 s instead of every call (the old
+                    // retry-at-once burned a full scan per frame), and log
+                    // at most once per 2 s.
+                    _camMgr = 0; _camObj = 0; _camTrM = 0; _camNat = 0;
+                    _camPosOff = 0;
+                    static CFAbsoluteTime sRejLogAt283 = 0;
+                    CFAbsoluteTime tRej283 = CFAbsoluteTimeGetCurrent();
+                    if (tRej283 - sRejLogAt283 > 2.0) {
+                        sRejLogAt283 = tRej283;
+                        [self log:[NSString stringWithFormat:
+                            @"CALIB REJECTED: cam=(%.1f,%.1f,%.1f) is %.1fm "
+                            @"from the live body — camera chain dropped, "
+                            @"re-resolving (%s)",
+                            cam[0], cam[1], cam[2], dcb282b,
+                            _camCalibrated ? "previous kept"
+                                           : "no previous — aim pivots on body"]];
+                    }
+                    _lastCalibAt = tRej283 - 4.5;   // next try in 0.5 s
                     return;
                 }
             }
@@ -11523,6 +11579,18 @@ NSString *FFRosterKeyDiag(uint64_t addr) {   // #120 one-shot key compare
             _camNat = 0;
             _camPosOff = 0;
             _camTrM = 0;
+            // #283 — THE CAMERA CHAIN MUST DIE WITH THE MATCH. The reset
+            // above cleared _camTrM/_camNat but NOT _camMgr/_camObj — so
+            // after a match change the chain walk kept reading the PREVIOUS
+            // match's freed CameraControllerManager and resolved the DEAD
+            // camera native forever (16:26 log: Cnat=0x285F3DA10, position
+            // frozen at (-49.5,18.9,-11.9) — the old match's camera — 118 m
+            // from the live body, while `off=0x0 calib=0` killed every
+            // position read and the aim eye). A new match recreates the
+            // manager and the camera object: drop both and let resolve()
+            // find the live ones.
+            _camMgr = 0;
+            _camObj = 0;
             _camEyeStale = NO;
             _eyeFwdOK = NO;
             _vpD8Logged = NO;

@@ -1510,3 +1510,52 @@ Root causes in the build-281 log [16:00:14–16:01:35] and fixes:
 6. **Scan cadence** — the scanner timer was recreated at 0.5 s (2 Hz) by
    startScan. Now always 0.05 s with a deadline gate: full rate for 4 s after
    the roster appears/jumps (match entry), 0.25 s steady (2× before).
+
+## Build 283 (2026-12-24) — build-282 log: E6 rejection was right, its missing recovery was the regression
+
+Evidence (user log 16:26:30–16:26:43, build 282, match entry then death):
+- Infinite loop: every tick `cam resolved @0x58 (-49.5,18.9,-11.9)` →
+  `CALIB REJECTED: … is 118.3m from the live body — keeping previous
+  calibration, retrying at once` — 40 rejections in 12 s, chain tries
+  302→341, ALWAYS the identical tuple `(-49.5,18.9,-11.9)` (the same
+  garbage the 281 log ACCEPTED as `CALIB OK` — frozen data in freed memory).
+- `chain: … Ltr=0x144E4F8A0 Lnat=0x289F05E20 Cnat=0x285F3DA10` constant —
+  the same DEAD camera native re-resolved every try.
+- `off=0x0 calib=0` → `ESP blank: players=14 … why=1 … tiny=4 oob=10`
+  (brief boxes=1/2 drawn via VP but mostly culled) and `viewDiag: …
+  pose=0 … eye=(0,0,0)` — the camera POSE read is dead → `if
+  (!srcFromCamPose) return;` → AIM DEAD the whole match (no lock lines).
+  Local body LIVE (`boneFK … c0=(58.62,12.68,35.48)`), VP FINE
+  (`vpOK=1 stale=0 nat=0x1061B0210`).
+- ROOT CAUSE found in code: the match-change reset in updatePlayers cleared
+  `_camTrM/_camNat/…` but NOT `_camMgr/_camObj` — after a match change the
+  chain walk kept reading the PREVIOUS match's freed CameraControllerManager
+  and always resolved the dead camera native. E6's `_lastCalibAt = 0`
+  retry-at-once then burned a full scan every frame re-proving the same
+  garbage. (Also: forceCameraReprobe never cleared _camMgr/_camObj either.)
+
+Fixes (build 283):
+1. Match-change reset now clears `_camMgr = 0; _camObj = 0;` — resolve()
+   re-finds the LIVE manager/camera of the new match.
+2. `forceCameraReprobe` clears `_camMgr/_camObj` too.
+3. CALIB REJECTED now: drops the WHOLE camera chain (mgr/object/transform/
+   native/posOff) so the next calibrate re-walks from the live match;
+   retry bounded at 0.5 s (`_lastCalibAt = now - 4.5`, was 0 = every
+   frame); log rate-limited to once per 2 s; message states whether a
+   previous calibration is being kept or the aim will pivot on the body.
+4. Chain-walk native selection validates body-proximity at RESOLUTION
+   time: candidate position read at the known class-layout offset (last
+   accepted / 0x58) must be ≤25 m from the live body, else the candidate
+   is skipped and the next controller is tried. Body unknown / read fails →
+   behavior unchanged.
+5. ESP head-anchored box: when `p.worldPos` is unreadable (zeros/NaN — the
+   `why=1` blank window) the box is built on the MEASURED head
+   (ffLastHeadFor, <3 s): top = real head, bottom = head − measured
+   headHeight. boneFK/posePos compose without the camera position offset,
+   so heads stay measurable through any calib gap. Normal path resumes the
+   instant feet read returns.
+6. Aim eye body-pivot: `if (!srcFromCamPose) return;` (the aim-killer
+   behind `eye=(0,0,0)`) now pivots the aim eye on the LIVE BODY when the
+   body is alive and the VP is live (`aimSrc = body + 1.2 m`, the same
+   pivot the frozen-camera path uses). If the body or VP is also gone the
+   old safe return still stands.

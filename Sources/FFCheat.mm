@@ -2390,7 +2390,34 @@ static FFMeasSlot *sMeasFind(uint64_t ent) {
         }
         // #218 — no camera eye, no aim. Without this the tick fell through
         // to `dir = tgt - (0,0,0)` and aimed from the world origin.
-        if (!srcFromCamPose) return;
+        // #283 — A DEAD CAMERA READ IS NOT A DEAD AIM. The 16:26 log sat
+        // with `viewDiag: … pose=0 … eye=(0,0,0)` — the camera native was
+        // stale after a match change — and this return kept the aim dead
+        // for the whole match. When the camera eye is unreadable but the
+        // LOCAL BODY is alive and the VP matrix is live, pivot the aim eye
+        // on the body: the same "pivot on the live body" fallback the
+        // frozen-camera path already uses (the third-person camera orbits
+        // the body at 1.5-3.5 m, and the steering residual is computed
+        // FROM the VP, so a body-pivot eye still closes the loop).
+        if (!srcFromCamPose) {
+            BOOL vpGood283 = ([reader vpOK] && ![reader vpIsStale]);
+            float bx283 = lp.worldPos.x, by283 = lp.worldPos.y + 1.2f,
+                  bz283 = lp.worldPos.z;
+            if (lp.hp > 0 && (bx283 != 0 || by283 != 0 || bz283 != 0) &&
+                vpGood283) {
+                aimSrc = (FFVector3){bx283, by283, bz283};
+                srcFromCamPose = YES;
+                static CFAbsoluteTime sBodyEyeLog283 = 0;
+                if (nowT - sBodyEyeLog283 > 3.0) {
+                    sBodyEyeLog283 = nowT;
+                    void (^hbe)(NSString *) = reader.logHandler;
+                    if (hbe) hbe(@"aim(245): camera eye unreadable — pivoting the "
+                                 @"aim eye on the live body");
+                }
+            } else {
+                return;
+            }
+        }
         FFAimVec3 dir = {tgt.x - aimSrc.x, tgt.y - aimSrc.y, tgt.z - aimSrc.z};
         float fl = sqrtf(dir.x * dir.x + dir.y * dir.y + dir.z * dir.z);
         if (fl < 0.3f) return;

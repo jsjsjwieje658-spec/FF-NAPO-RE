@@ -756,22 +756,50 @@ CGPoint FFESPHipProject(FFGameReader *reader, FFVector3 w,
             // height, and the dot is drawn at the real aim point, so the
             // dot visibly sits above / below / beside the body when the
             // resolver is wrong.
-            CGPoint f = FFESPProject(reader, p.worldPos, VW, VH);
-            FFVector3 top = p.worldPos;
-            // #275 — SMART BOX TOP: the REAL measured head when a fresh one
-            // exists (stand ~1.34-1.91 m, crouch ~1.1 m, prone ~0.55-0.8 m) —
-            // the fixed +1.62 m drew a floating box over a prone enemy and a
-            // too-tall box over a croucher. The constant stays only as the
-            // fallback (a measurement or the old number, never a made-up
-            // head — the user's standing rule).
-            float topH = 1.62f;
-            if (p.headMeasAt > 0 && p.headPos.y > p.worldPos.y + 0.35f &&
-                p.headPos.y < p.worldPos.y + 2.4f &&
-                (tUp0 - p.headMeasAt) < 2.0) {
-                topH = (p.headPos.y - p.worldPos.y) + 0.10f;
+            CGPoint f, h;
+            BOOL feetDead283 =
+                (p.worldPos.x == 0.f && p.worldPos.y == 0.f &&
+                 p.worldPos.z == 0.f) ||
+                !isfinite(p.worldPos.x) || !isfinite(p.worldPos.y) ||
+                !isfinite(p.worldPos.z);
+            if (!feetDead283) {
+                f = FFESPProject(reader, p.worldPos, VW, VH);
+                FFVector3 top = p.worldPos;
+                // #275 — SMART BOX TOP: the REAL measured head when a fresh one
+                // exists (stand ~1.34-1.91 m, crouch ~1.1 m, prone ~0.55-0.8 m) —
+                // the fixed +1.62 m drew a floating box over a prone enemy and a
+                // too-tall box over a croucher. The constant stays only as the
+                // fallback (a measurement or the old number, never a made-up
+                // head — the user's standing rule).
+                float topH = 1.62f;
+                if (p.headMeasAt > 0 && p.headPos.y > p.worldPos.y + 0.35f &&
+                    p.headPos.y < p.worldPos.y + 2.4f &&
+                    (tUp0 - p.headMeasAt) < 2.0) {
+                    topH = (p.headPos.y - p.worldPos.y) + 0.10f;
+                }
+                top.y += topH;
+                h = FFESPProject(reader, top, VW, VH);
+            } else {
+                // #283 — HEAD-ANCHORED BOX WHEN THE FEET READ IS DEAD. A
+                // calib gap (new match / camera swap) can leave worldPos at
+                // 0 and every box was culled tiny/oob — "ESP blank why=1" —
+                // while the skeleton head WAS being measured (boneFK/posePos
+                // compose without the camera position offset). When the feet
+                // are unreadable, anchor the box on the MEASURED head: top =
+                // the real head, bottom = head − the measured head height
+                // (the #275 constant stays as the height fallback only).
+                // Real measured entries only; the normal path above takes
+                // back over the instant the feet read returns.
+                FFVector3 lh283 = {0.f, 0.f, 0.f};
+                float la283 = 999.f;
+                if (![reader ffLastHeadFor:p.address head:&lh283 ageS:&la283] ||
+                    !(la283 < 3.0f)) { espNonFinite++; continue; }
+                float hh283 = (p.headHeight > 0.3f && p.headHeight < 2.4f)
+                              ? p.headHeight : 1.62f;
+                h = FFESPProject(reader, lh283, VW, VH);
+                FFVector3 bot283 = { lh283.x, lh283.y - hh283, lh283.z };
+                f = FFESPProject(reader, bot283, VW, VH);
             }
-            top.y += topH;
-            CGPoint h = FFESPProject(reader, top, VW, VH);
             FFESPBox bLat;
             // #278 — a projection hiccup (behind the camera / torn read)
             // keeps the last good box for 0.25 s — but the moment the
