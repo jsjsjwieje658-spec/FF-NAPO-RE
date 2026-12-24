@@ -1606,3 +1606,47 @@ Fixes (build 284) — every number from real measured entries:
    per real release. Anti flip-flop = anti shake.
 6. Log honesty: the lock line now prints src=bodyPivot283 when the body
    pivot actually steered (was printed as camPose).
+
+## Build 285 (2026-12-24) — build-284 log: the VP-eye inverse had a transpose bug
+
+User feedback: "Lỗi lệch nặng esp cũng bật dật dật ẩn hiện aim lỗi nặng" +
+log 17:26:13–17:27:11.
+
+Evidence in the log (all three symptoms, one root cause):
+- viewDiag eye jumped 20–30 m every 5 s: (69,13,-4) → (69,15,3) →
+  (60,13,40) → (53,17,38) → (66,20,16) → (71,13,28), y up to 20.1 while
+  the local body stood at ~(62–69, 12.8, 22–32) — the build-284 VP-derived
+  eye was GARBAGE.
+- Aim heavily broken: dView=-83.7/-63.5, viewErr=83.6deg, scr=(-9999,-9999)
+  offScr=1, "eye jump 20m rejected", "steer held — pivot jumped >5m".
+- ESP blinking: "camera read FROZEN 9.7m from LIVE body" every ~5 s →
+  forceCameraReprobe → `_vpOK=NO _vpNat=0` → `espDraw: drawn=0 … vp=0/0/1
+  … vpNat=0x0` → matrix re-found 1 s later → forever.
+- "CALIB: waiting camera native (try 1)" + "CameraControllerManager
+  late-resolved" spammed ~1/s.
+
+Root cause (bug in build 284): the 3x3 inverse in vpCameraEye used the
+COFACTOR matrix as-is instead of its TRANSPOSE — it solved M^T·C = b
+instead of M·C = b. Verified numerically on a concrete example: old
+pairing returns 0.40, true solution 0.36. Plus two validation holes the
+log exposed: `_localPos` goes garbage (`bones: … lp0=(0.00,0.00,nan)`)
+and the old hasLocal test then SKIPPED the distance gate entirely, and the
+20 m gate was loose enough to pass eyes 15–20 m off the body.
+
+Fixes (build 285):
+1. vpCameraEye: correct adjugate (Cx uses Cof00/Cof10/Cof20, Cy Cof01/
+   Cof11/Cof21, Cz Cof02/Cof12/Cof22 — the transpose). Verified by hand
+   on a known 3x3 system. One-shot log `camEye285: VP eye (x,y,z) d=..m
+   from live body` so the next log proves the eye directly.
+2. Validation anchor: the local player's own worldPos (the +0x710 chain,
+   live in every log — the aim's body-pivot eyes matched boneFK/posePos)
+   first, _localPos second; nan/zero anchor → the eye is REFUSED (wrong
+   serve is worse than no serve). Body-distance gate tightened 20 m → 10 m
+   (TPS orbit 1.5–3.5 m; 10 m covers vehicle/glide/parachute).
+3. forceCameraReprobe: never clears a healthy VP any more (clear only
+   when already missing/stale) — a re-probe request can no longer blank
+   the ESP; self-throttled to one per 2 s — no caller can spam it again.
+4. New frozen-VP detector in beginFrameVP: bit-identical matrix for >2 s
+   WHILE the live local body moved >2 m = dead camera object's leftover →
+   junk → stale → re-probe. A standing player with a still camera is
+   never flagged (the body must have moved).

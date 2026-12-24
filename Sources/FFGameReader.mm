@@ -1542,6 +1542,16 @@ static void FFFloatLine(FFMemory *mem, uint64_t addr, const char *tag, char *out
 // refresh tick re-calibrate; the VP matrix is dropped too (its offset
 // moved 0x100 → 0x30C mid-match in the same log).
 - (void)forceCameraReprobe {
+    // #285 — SELF-THROROTTLE. The 16:26 log called this EVERY TICK (the
+    // garbage VP eye tripped the aim's frozen-camera detector 40x in 12 s)
+    // and each call reset _camMgr/_calibAttempts/_lastCalibAt, so the
+    // "CALIB: waiting camera native (try 1)" + "CameraControllerManager
+    // late-resolved" pair spammed ~1/s all match. One re-probe per 2 s is
+    // plenty — the thing being re-probed cannot change faster.
+    static CFAbsoluteTime sReprobeAt285 = 0;
+    CFAbsoluteTime tR285 = CFAbsoluteTimeGetCurrent();
+    if (sReprobeAt285 > 0 && tR285 - sReprobeAt285 < 2.0) return;
+    sReprobeAt285 = tR285;
     _camCalibrated = NO;
     _camNat = 0;
     _camPosOff = 0;
@@ -1553,10 +1563,23 @@ static void FFFloatLine(FFMemory *mem, uint64_t addr, const char *tag, char *out
     _eyeFwdOK = NO;
     _lastCalibAt = 0;
     _calibAttempts = 0;
-    _vpOK = NO;
-    _vpNat = 0;
-    _vpStale = NO;
-    [self log:@"cam re-probe requested (frozen camera read) — recalibrating camera + VP"];
+    // #285 — NEVER NUKE A HEALTHY VP. The old unconditional `_vpOK = NO;
+    // _vpNat = 0` turned every re-probe request into an ESP blackout
+    // (16:26 log: `espDraw: … drawn=0 … vp=0/0/1 … vpNat=0x0` then a
+    // re-found matrix 1 s later, forever — user: "esp cũng bật dật dật
+    // ẩn hiện"). The VP has its OWN per-frame validation and its own
+    // frozen detection (below) — clear it only when it is already
+    // missing or stale, i.e. when clearing it costs nothing.
+    BOOL vpHealthy285 = (_vpOK && !_vpStale);
+    if (!vpHealthy285) {
+        _vpOK = NO;
+        _vpNat = 0;
+        _vpStale = NO;
+    }
+    [self log:[NSString stringWithFormat:
+        @"cam re-probe requested (frozen camera read) — recalibrating %@",
+        vpHealthy285 ? @"camera (VP kept: matrix healthy)"
+                     : @"camera + VP"]];
 }
 
 - (void)calibrate {
@@ -2879,7 +2902,56 @@ static BOOL FFVPish(const float *m) {
     } else if (r1v <= 2.05f) {
         sR1HighRun282 = 0;
     }
+    // #285 — A FROZEN-BUT-WELL-FORMED MATRIX IS DEAD, NOT HEALTHY.
+    // Clearing the VP on every camera re-probe is gone now (it blanked
+    // the ESP on every false alarm), so a genuinely frozen matrix — the
+    // leftover of a destroyed camera object — must be caught here
+    // instead. Real play rewrites this matrix EVERY frame (16:26 log:
+    // m15 changed on every single sample); only a dead object returns
+    // bit-identical floats for seconds. The test is honest on both
+    // sides: the matrix must be identical for >2 s WHILE the live local
+    // body moved >2 m in that window — a standing player with a still
+    // camera is legitimately static and is never flagged.
+    static float sVPLast285[16];
+    static BOOL sVPHasLast285 = NO;
+    static CFAbsoluteTime sVPChangedAt285 = 0;
+    static float sVPLB285[3] = {0, 0, 0};
+    BOOL vpFrozen285 = NO;
+    {
+        BOOL changed = !sVPHasLast285;
+        if (!changed) {
+            for (int i = 0; i < 16; i++) {
+                if (fabsf(m[i] - sVPLast285[i]) > 1e-7f) { changed = YES; break; }
+            }
+        }
+        if (changed) {
+            memcpy(sVPLast285, m, sizeof(sVPLast285));
+            sVPHasLast285 = YES;
+            sVPChangedAt285 = now;
+            sVPLB285[0] = _localPos[0];
+            sVPLB285[1] = _localPos[1];
+            sVPLB285[2] = _localPos[2];
+        } else if (sVPChangedAt285 > 0 && (now - sVPChangedAt285) > 2.0) {
+            float ldxF = _localPos[0] - sVPLB285[0],
+                  ldyF = _localPos[1] - sVPLB285[1],
+                  ldzF = _localPos[2] - sVPLB285[2];
+            BOOL bodyMoved285 =
+                (_localPos[0] == _localPos[0] && _localPos[1] == _localPos[1] &&
+                 _localPos[2] == _localPos[2]) &&
+                (sqrtf(ldxF*ldxF + ldyF*ldyF + ldzF*ldzF) > 2.0f);
+            if (bodyMoved285) {
+                vpFrozen285 = YES;
+                static CFAbsoluteTime sFrzLog285 = 0;
+                if (now - sFrzLog285 > 5.0) {
+                    sFrzLog285 = now;
+                    [self log:@"VP matrix frozen >2 s while the body moved "
+                              @"— treating as stale, re-probing"];
+                }
+            }
+        }
+    }
     BOOL vpJunk = (!vpShapeOK || r1v < 1.00f || r1v > 12.0f || focalTorn282 ||
+                   vpFrozen285 ||
                    !isfinite(m[12]) || !isfinite(m[13]) || !isfinite(m[15]) ||
                    fabsf(m[12]) > 1e6f || fabsf(m[13]) > 1e6f);
     if (!vpJunk) sR1Prev282 = r1v;
@@ -10345,23 +10417,76 @@ static int sHbVKey[8], sHbVVal[8], sHbVN = 0;
               + a02 * (a10 * a21 - a11 * a20);
     if (!isfinite(det) || fabsf(det) < 1e-9f) return NO;
     float bx = -m[12], by = -m[13], bz = -m[15];
+    // #285 — THE ADJUGATE IS THE TRANSPOSE OF THE COFACTOR MATRIX. The
+    // 16:26 log proved the build-284 eye was garbage: it jumped 20-30 m
+    // every 5 s (y up to 20.1 while the real camera sits at ~12.8), every
+    // steer wrote BESIDE the head ("dView=-83.7", "scr=(-9999,-9999)"),
+    // and the bogus "camera read FROZEN 9.7m from LIVE body" fired every
+    // tick — each one clearing the VP, so the ESP blinked on and off
+    // ("esp cũng bật dật dật ẩn hiện"). The bug: the three products below
+    // paired the cofactor matrix as-is instead of its TRANSPOSE, which
+    // solves M^T·C = b instead of M·C = b. Verified numerically on a
+    // concrete 3x3 example: the old pairing returns 0.40 where the true
+    // solution is 0.36. Now:
+    //   C_i = (Cof_0i·b0 + Cof_1i·b1 + Cof_2i·b2) / det
     float inv00 = (a11 * a22 - a12 * a21), inv01 = -(a10 * a22 - a12 * a20),
           inv02 = (a10 * a21 - a11 * a20);
     float inv10 = -(a01 * a22 - a02 * a21), inv11 = (a00 * a22 - a02 * a20),
           inv12 = -(a00 * a21 - a01 * a20);
     float inv20 = (a01 * a12 - a02 * a11), inv21 = -(a00 * a12 - a02 * a10),
           inv22 = (a00 * a11 - a01 * a10);
-    float cx = (inv00 * bx + inv01 * by + inv02 * bz) / det;
-    float cy = (inv10 * bx + inv11 * by + inv12 * bz) / det;
-    float cz = (inv20 * bx + inv21 * by + inv22 * bz) / det;
+    float cx = (inv00 * bx + inv10 * by + inv20 * bz) / det;
+    float cy = (inv01 * bx + inv11 * by + inv21 * bz) / det;
+    float cz = (inv02 * bx + inv12 * by + inv22 * bz) / det;
     if (!isfinite(cx) || !isfinite(cy) || !isfinite(cz)) return NO;
     if (cy < 1.f || cy > 300.f || fabsf(cx) > 5000.f || fabsf(cz) > 5000.f)
         return NO;
-    float lx = _localPos[0], ly = _localPos[1], lz = _localPos[2];
-    BOOL hasLocal = (fabsf(lx) > 0.01f || fabsf(ly) > 0.01f || fabsf(lz) > 0.01f);
-    if (hasLocal) {
-        float dx = lx - cx, dy = ly - cy, dz = lz - cz;
-        if (sqrtf(dx * dx + dy * dy + dz * dz) > 20.f) return NO;
+    // #285 — THE VALIDATION ANCHOR MUST BE LIVE, OR THE EYE IS REFUSED.
+    // The 16:26 log showed `_localPos` going garbage (`bones: … lp0=
+    // (0.00,0.00,nan)`) — and the old hasLocal test (nan > 0.01 == false)
+    // then SKIPPED the distance gate entirely, so any garbage eye walked
+    // straight through (that is how y=20.1 got accepted). The local
+    // player's own worldPos (the +0x710 chain the aim already pivots on)
+    // is live and proven in every log; use it first, _localPos second,
+    // and when NEITHER is readable and finite there is no anchor — a
+    // wrong serve is worse than no serve, so refuse the eye.
+    float lx = 0.f, ly = 0.f, lz = 0.f;
+    BOOL hasLocal = NO;
+    {
+        FFPlayer *lp284 = [self localPlayer];
+        if (lp284 && lp284.worldPos.x == lp284.worldPos.x &&
+            lp284.worldPos.y == lp284.worldPos.y &&
+            lp284.worldPos.z == lp284.worldPos.z &&
+            !(lp284.worldPos.x == 0.f && lp284.worldPos.y == 0.f &&
+              lp284.worldPos.z == 0.f)) {
+            lx = lp284.worldPos.x; ly = lp284.worldPos.y; lz = lp284.worldPos.z;
+            hasLocal = YES;
+        }
+    }
+    if (!hasLocal && _localPos[0] == _localPos[0] &&
+        _localPos[1] == _localPos[1] && _localPos[2] == _localPos[2] &&
+        (fabsf(_localPos[0]) > 0.01f || fabsf(_localPos[1]) > 0.01f ||
+         fabsf(_localPos[2]) > 0.01f)) {
+        lx = _localPos[0]; ly = _localPos[1]; lz = _localPos[2];
+        hasLocal = YES;
+    }
+    if (!hasLocal) return NO;   // no live anchor → no eye (safe fallback)
+    float dx = lx - cx, dy = ly - cy, dz = lz - cz;
+    float dEye284 = sqrtf(dx * dx + dy * dy + dz * dz);
+    // #285 — 20 m was too loose (the 16:26 garbage eyes at 15-20 m passed
+    // it). A third-person camera orbits its body at 1.5-3.5 m; 10 m
+    // still covers vehicle/glide/parachute views. Beyond that the eye is
+    // refused and the previous fallbacks stand.
+    if (dEye284 > 10.f) return NO;
+    {
+        static CFAbsoluteTime sEyeLog285 = 0;
+        CFAbsoluteTime tE285 = CFAbsoluteTimeGetCurrent();
+        if (tE285 - sEyeLog285 > 10.0) {
+            sEyeLog285 = tE285;
+            [self log:[NSString stringWithFormat:
+                @"camEye285: VP eye (%.1f,%.1f,%.1f) %.1fm from live body",
+                cx, cy, cz, dEye284]];
+        }
     }
     if (xyz) { xyz[0] = cx; xyz[1] = cy; xyz[2] = cz; }
     return YES;
