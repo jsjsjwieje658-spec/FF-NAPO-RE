@@ -261,7 +261,9 @@ static CFAbsoluteTime sSteerAt = 0;
                     // view ("cảm ứng can thiệp làm aim rung"). Restore
                     // only when there is NO lock: one yield per lock,
                     // one restore per release, not per gap.
+                    static CFAbsoluteTime sLockGone284 = 0;   // #284
                     if ([[FFGameReader shared] ffAimLockAddr] != 0) {
+                        sLockGone284 = 0;   // lock live — re-arm the release timer
                         static CFAbsoluteTime sHeldAw = 0;
                         if (tAw - sHeldAw > 4.0) {
                             sHeldAw = tAw;
@@ -272,17 +274,35 @@ static CFAbsoluteTime sSteerAt = 0;
                                            @"no flip, no shake");
                         }
                     } else {
-                        FFAimCoreAssistOn(matchNow, lpF.address);
-                        void (^hAw)(NSString *) =
-                            [[FFGameReader shared] logHandler];
-                        if (hAw) hAw(@"aim(245): assist restored (lock lost → "
-                                     @"AllOn, ban=0) — game's own catch is back");
+                        // #284 — RESTORE ONLY ON A REAL RELEASE. The 16:53
+                        // log flipped the game's assist AllOn→AllOff→AllOn
+                        // every ~1 s because the lock blipped in and out
+                        // (the wrong eye never converged) and each flip is
+                        // a game write + the game's own catch engaging —
+                        // felt as lag/shake ("khá lag khi dùng"). The lock
+                        // must now be gone for 0.5 s before the catch is
+                        // handed back: one yield per lock, one restore per
+                        // real release.
+                        if (sLockGone284 == 0) {
+                            sLockGone284 = tAw;   // first sample without lock
+                        } else if (tAw - sLockGone284 > 0.5) {
+                            sLockGone284 = 0;
+                            FFAimCoreAssistOn(matchNow, lpF.address);
+                            void (^hAw)(NSString *) =
+                                [[FFGameReader shared] logHandler];
+                            if (hAw) hAw(@"aim(245): assist restored (lock lost → "
+                                         @"AllOn, ban=0) — game's own catch is back");
+                        }
                     }
                 }
             }
         }
     }
 }
+
+// #284 — which point the aim steered FROM this tick (log honesty):
+// 0 = projection eye, 1 = camera eye, 2 = live-body pivot (last resort).
+static int sAimEyeSrc284 = 1;
 
 // ============================================================
 // AIM TICK — chọn mục tiêu trên màn hình rồi GHI bộ nhớ trạng thái
@@ -2252,6 +2272,7 @@ static FFMeasSlot *sMeasFind(uint64_t ent) {
             float cx[3] = {0.f, 0.f, 0.f};
             BOOL pivotFromProj = [reader projEye:cx ageS:NULL];
             if (!pivotFromProj) [reader camEye:cx];
+            sAimEyeSrc284 = pivotFromProj ? 0 : 1;   // #284
             BOOL camJunk = !(isfinite(cx[0]) && isfinite(cx[1]) && isfinite(cx[2])) ||
                            cx[1] < 0.3f || cx[1] > 500.f ||
                            (fabsf(cx[0]) < 0.01f && fabsf(cx[2]) < 0.01f);
@@ -2372,6 +2393,7 @@ static FFMeasSlot *sMeasFind(uint64_t ent) {
             if (!srcFromCamPose && !camJunk) {
                 aimSrc = (FFVector3){cx[0], cx[1], cx[2]};
                 srcFromCamPose = YES;
+                sAimEyeSrc284 = 1;   // #284 — real camera eye
                 // the camera is authoritative — a camera jump is a real
                 // move (spectate switch, respawn), never a bad read, so
                 // the eye-jump guard must not pin the old point.
@@ -2407,6 +2429,7 @@ static FFMeasSlot *sMeasFind(uint64_t ent) {
                 vpGood283) {
                 aimSrc = (FFVector3){bx283, by283, bz283};
                 srcFromCamPose = YES;
+                sAimEyeSrc284 = 2;   // #284 — body pivot (last resort)
                 static CFAbsoluteTime sBodyEyeLog283 = 0;
                 if (nowT - sBodyEyeLog283 > 3.0) {
                     sBodyEyeLog283 = nowT;
@@ -3266,7 +3289,8 @@ static FFMeasSlot *sMeasFind(uint64_t ent) {
                 // is on the real head or 30 cm under it.
                 (best ? (best.headPos.y - best.worldPos.y) : 0.f),
                 (best && best.headBoneOK) ? 1 : 0,
-                srcFromCamPose ? @"camPose" : @"headPos",
+                sAimEyeSrc284 == 2 ? @"bodyPivot283"
+                    : (srcFromCamPose ? @"camPose" : @"headPos"),
                 (haveScreen && haveFocal) ? (focalFromVP ? @"S" : @"Sv") : @"A",
                 (double)focalY,
                 sLeadLastA[0], sLeadLastA[1], sLeadLastA[2],

@@ -78,6 +78,8 @@ extern "C" void *memmem(const void *haystack, size_t haystackLen,
     int      _posOffZ;            // scattered layout: x@_posOffset y@_posOffY z@_posOffZ
     int      _posOffY;
     FFVector3 _camPos;            // native camera world position (calibrated)
+    BOOL     _camPosFromVP284;    // #284 _camPos is the VP-derived eye
+    CFAbsoluteTime _camEyeVPAt284; // #284 freshness stamp of that eye
     // #217 — the eye that `project:` ACTUALLY used this tick (after the
     // stale/frozen fallbacks). The aim must pivot about exactly this point,
     // otherwise the crosshair and the dot are computed from different
@@ -1669,8 +1671,25 @@ static void FFFloatLine(FFMemory *mem, uint64_t addr, const char *tag, char *out
             [mem read:_camMgr + OFF_CAMMGR_CAMERA to:&co2 size:8];
             if (co2 > 0x100000000ULL && co2 < 0x800000000ULL) _camObj = co2;
         }
-        [self log:[NSString stringWithFormat:
-            @"CALIB: waiting camera native (try %d)", _calibAttempts]];
+        // #284 — WITH A LIVE VP THERE IS NOTHING TO SPIN FOR. The
+        // 16:53 log ran "CALIB: waiting camera native (try 42..53)" every
+        // 5 s all match, each try a wide offset scan, while the camera
+        // OBJECT was alive the whole time (VP matrix @camMain+0x100 read
+        // and validated per frame). When the VP-derived eye validates,
+        // the module already has everything the transform chain would
+        // have provided — the retry slows to ~30 s and the log to once
+        // per 30 s instead of burning a scan burst every 5 s forever.
+        float vpe284w[3];
+        BOOL vpLive284 = [self vpCameraEye:vpe284w];
+        static CFAbsoluteTime sWaitLog284 = 0;
+        CFAbsoluteTime tW284 = CFAbsoluteTimeGetCurrent();
+        if (!vpLive284 || tW284 - sWaitLog284 > 30.0) {
+            if (vpLive284) sWaitLog284 = tW284;
+            [self log:[NSString stringWithFormat:
+                @"CALIB: waiting camera native (try %d)%s", _calibAttempts,
+                vpLive284 ? " — VP eye live, retry slowed to 30 s" : ""]];
+        }
+        if (vpLive284) _lastCalibAt = tW284 + 25.0;   // gate: <5 s → skips ~30 s
         return;
     }
 
@@ -1983,7 +2002,18 @@ static void FFFloatLine(FFMemory *mem, uint64_t addr, const char *tag, char *out
 
 - (CGPoint)project:(FFVector3)pos {
     CGPoint out = CGPointMake(-9999, -9999);
-    if (!_camCalibrated || _posOffset <= 0) { _projWhy = 1; return out; }
+    // #284 — A VALID VP-DERIVED EYE IS AS GOOD AS A CALIBRATION. The old
+    // guard (`!_camCalibrated || _posOffset <= 0`) was a proxy for "the
+    // eye cannot be trusted" — but when vpCameraEye produced a body-
+    // validated camera position within the last second, the eye IS the
+    // game's own and the aim-quat forward is live: project from it. This
+    // closes the last `ESP blank: … vpStale=1 why=1` window (a stale VP
+    // fell back to project(), which returned why=1 while uncalibrated).
+    BOOL vpEye284 = _camPosFromVP284 &&
+        (CFAbsoluteTimeGetCurrent() - _camEyeVPAt284) < 1.0;
+    if ((!_camCalibrated || _posOffset <= 0) && !vpEye284) {
+        _projWhy = 1; return out;
+    }
     FFVector3 eye = _camPos;
     FFVector3 f = {0, 0, 0}, sv = {0, 0, 0}, u = {0, 0, 0};
     // #143: the _camPos built by refreshCamPos may still be the frozen
@@ -10275,7 +10305,90 @@ static int sHbVKey[8], sHbVVal[8], sHbVN = 0;
     return YES;
 }
 
+// ============================================================
+// #284 — THE CAMERA EYE FROM THE LIVE VP MATRIX. The 16:53 log proved
+// the last hole in the chain: the camera OBJECT is alive every frame
+// (`vpNat=0x105039010 vpOff=0x100` — the matrix is read and validated
+// per frame, `vp=1/0/1`) while the transform walk that used to supply
+// the eye never completes (`CALIB: waiting camera native (try 42..53)`,
+// `pose=0 … eye=(0,0,0)`). With the eye dead the aim pivoted on the
+// BODY (build-283 fallback) and a third-person camera orbits 1.5-3.5 m
+// from its body — at 2-6 m target distance that parallax is 15-25°, so
+// every steer wrote the view BESIDE the marked head (user: "Aim đặt tâm
+// đến vị trí lệch so với vị trí head pos đánh dấu") and never converged
+// (lock churn → game-assist AllOn/AllOff storm → "khá lag khi dùng").
+//
+// The camera position is ALREADY INSIDE the VP matrix, exactly: the
+// game's own vpProjectX uses
+//     clip.x = m0·x+m4·y+m8·z+m12
+//     clip.y = m1·x+m5·y+m9·z+m13
+//     clip.w = m3·x+m7·y+m11·z+m15
+// so the camera centre C (the point that maps to clip.x=clip.y=clip.w=0)
+// solves the 3x3 system
+//     [m0 m4 m8 ; m1 m5 m9 ; m3 m7 m11] · C = −(m12, m13, m15)
+// i.e. C = −M⁻¹·b — the exact inverse of the projection the boxes are
+// drawn with. Every input is a REAL measured matrix entry; nothing is
+// guessed. The result is then held to the same rules as every other eye
+// source in this file: finite, sane world bounds, and within 20 m of
+// the LIVE local body (a third-person camera never sits farther from
+// its own body) — any failure returns NO and the previous fallbacks
+// stand. Wrong serve is worse than no serve.
+// ============================================================
+- (BOOL)vpCameraEye:(float *)xyz {
+    if (!_vpOK || _vpStale) return NO;
+    float *m = _vpCur;
+    float a00 = m[0], a01 = m[4], a02 = m[8];
+    float a10 = m[1], a11 = m[5], a12 = m[9];
+    float a20 = m[3], a21 = m[7], a22 = m[11];
+    float det = a00 * (a11 * a22 - a12 * a21)
+              - a01 * (a10 * a22 - a12 * a20)
+              + a02 * (a10 * a21 - a11 * a20);
+    if (!isfinite(det) || fabsf(det) < 1e-9f) return NO;
+    float bx = -m[12], by = -m[13], bz = -m[15];
+    float inv00 = (a11 * a22 - a12 * a21), inv01 = -(a10 * a22 - a12 * a20),
+          inv02 = (a10 * a21 - a11 * a20);
+    float inv10 = -(a01 * a22 - a02 * a21), inv11 = (a00 * a22 - a02 * a20),
+          inv12 = -(a00 * a21 - a01 * a20);
+    float inv20 = (a01 * a12 - a02 * a11), inv21 = -(a00 * a12 - a02 * a10),
+          inv22 = (a00 * a11 - a01 * a10);
+    float cx = (inv00 * bx + inv01 * by + inv02 * bz) / det;
+    float cy = (inv10 * bx + inv11 * by + inv12 * bz) / det;
+    float cz = (inv20 * bx + inv21 * by + inv22 * bz) / det;
+    if (!isfinite(cx) || !isfinite(cy) || !isfinite(cz)) return NO;
+    if (cy < 1.f || cy > 300.f || fabsf(cx) > 5000.f || fabsf(cz) > 5000.f)
+        return NO;
+    float lx = _localPos[0], ly = _localPos[1], lz = _localPos[2];
+    BOOL hasLocal = (fabsf(lx) > 0.01f || fabsf(ly) > 0.01f || fabsf(lz) > 0.01f);
+    if (hasLocal) {
+        float dx = lx - cx, dy = ly - cy, dz = lz - cz;
+        if (sqrtf(dx * dx + dy * dy + dz * dz) > 20.f) return NO;
+    }
+    if (xyz) { xyz[0] = cx; xyz[1] = cy; xyz[2] = cz; }
+    return YES;
+}
+
 - (void)refreshCamPos {
+    // #284 — LIVE CAMERA EYE FROM THE VP MATRIX, first source. The game's
+    // own VP carries the exact camera centre every frame (see vpCameraEye)
+    // and it survives everything that killed the transform walk (new
+    // match, dead controller chain, uncalibrated layout). When it
+    // validates against the live body it IS the camera position — the
+    // walk below can add nothing and its frozen m_LocalPosition was the
+    // #143 bug — so take it and return. The quaternion POSE (_camQ) still
+    // comes from the walk when that works; project() falls to the
+    // aim-quat forward + this real eye otherwise (the same VP the boxes
+    // are drawn from, so crosshair and boxes finally agree).
+    {
+        float vpe284[3];
+        if ([self vpCameraEye:vpe284]) {
+            _camPos = (FFVector3){vpe284[0], vpe284[1], vpe284[2]};
+            _camEyeStale = NO;
+            _camPosFromVP284 = YES;
+            _camEyeVPAt284 = CFAbsoluteTimeGetCurrent();
+            return;
+        }
+        _camPosFromVP284 = NO;
+    }
     if (!_camCalibrated) return;
     FFMemory *mem = [FFMemory shared];
     FFVector3 w = {0, 0, 0};
@@ -11592,6 +11705,8 @@ NSString *FFRosterKeyDiag(uint64_t addr) {   // #120 one-shot key compare
             _camMgr = 0;
             _camObj = 0;
             _camEyeStale = NO;
+            _camPosFromVP284 = NO;   // #284 — new match → VP eye re-derives
+            _camEyeVPAt284 = 0;
             _eyeFwdOK = NO;
             _vpD8Logged = NO;
             _camPoseOK = NO;

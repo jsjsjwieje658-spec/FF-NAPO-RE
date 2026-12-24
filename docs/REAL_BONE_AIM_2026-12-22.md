@@ -1559,3 +1559,50 @@ Fixes (build 283):
    body is alive and the VP is live (`aimSrc = body + 1.2 m`, the same
    pivot the frozen-camera path uses). If the body or VP is also gone the
    old safe return still stands.
+
+## Build 284 (2026-12-24) — build-283 log: the eye was the bug — camera position from the live VP matrix
+
+User feedback + evidence (log 16:53:33–16:54:33, build 283):
+- "Aim đặt tâm đến vị trí lệch so với vị trí head pos đánh dấu, khá lag khi dùng".
+- The 283 fixes held (no more reject spam, aim alive, boxes drawn=14) but
+  `CALIB: waiting camera native (try 42..53)` ran every 5 s all match and
+  `viewDiag: … pose=0 … eye=(0,0,0)` — the camera POSITION never resolved,
+  so the aim steered from the build-283 BODY pivot ("camera eye unreadable
+  — pivoting the aim eye on the live body" every 2–3 s).
+- Smoking gun: `aimChk: wrote=(136.2,8.5) … cam=(120.2,-5.9) dView=-16.0`
+  at dist=5 m, but `dView=-0.2` at dist=65 m — the write channels are
+  FINE; the direction is computed from the wrong eye. The third-person
+  camera orbits the body at 1.5–3.5 m; steering from the BODY instead of
+  the CAMERA shifts the direction by atan(eyeError/dist) — 15–25° at
+  2–6 m, ~2° at 65 m. Hence the crosshair landing beside the drawn head
+  marker (which the live VP projects correctly) and the steer never
+  converging (lock churn → game-assist AllOn/AllOff storm every ~1 s →
+  the felt lag).
+- Why the transform chain never resolves: Match+0xE0 (CameraControllerManager)
+  does not hold a live manager in this scene, so the controllers-array walk
+  finds no valid native — while the camera OBJECT itself is ALIVE and read
+  every frame: `vpNat=0x105039010 vpOff=0x100`, `vp=1/0/1` (VP matrix
+  @camMain+0x100).
+
+Fixes (build 284) — every number from real measured entries:
+1. vpCameraEye: the camera position is ALREADY inside the VP matrix —
+   the point C where clip.x=clip.y=clip.w=0 solves
+   [m0 m4 m8; m1 m5 m9; m3 m7 m11]·C = −(m12,m13,m15) — the exact inverse
+   of the projection vpProjectX draws the boxes with. Validated: finite,
+   sane bounds, ≤20 m from the live body. No new offsets, no guessing.
+2. refreshCamPos takes the VP-derived eye first and returns (the game's
+   own matrix beats the frozen m_LocalPosition walk that caused #143).
+   The aim's camEye/projEye now return the REAL camera position →
+   srcFromCamPose=YES from the camera again → crosshair lands on the marked
+   head, steer converges, lock churn and the assist storm die.
+3. project() no longer returns why=1 while uncalibrated when a body-
+   validated VP eye is <1 s old — closes the last `ESP blank … vpStale=1
+   why=1` window (FFESPProject fallbacks work again).
+4. calibrate: when the chain walk fails but the VP eye is valid, the
+   retry slows 5 s → 30 s and logs once per 30 s ("VP eye live, retry
+   slowed to 30 s") — no more endless scan bursts.
+5. Assist watchdog: the game's catch is restored only after the lock has
+   been gone for 0.5 s (was: any blip) — one yield per lock, one restore
+   per real release. Anti flip-flop = anti shake.
+6. Log honesty: the lock line now prints src=bodyPivot283 when the body
+   pivot actually steered (was printed as camPose).
