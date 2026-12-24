@@ -1720,3 +1720,62 @@ Fixes (Sources/FFGameReader.mm + Sources/FFOverlay.mm):
 Expected in the next log: dot=(0,0)px offsets, no "VP: matrix lost" windows,
 no tiny=13 behind-camera miscounts, fov= constant across the whole session,
 boxes steady through scope open/close.
+
+## Build 287 (Aim speed + smoothness — "mượt mà nhanh lẹ, hết dật dật")
+
+User on build 286 + log [18:18:51–18:24:04]: "Cải thiện tốc độ cho tâm bám
+theo đầu địch mượt mà nhanh hơn nữa fix lỗi dật dật khi aim hoạt động và di
+chuyển tâm không còn dật dật khi tâm cố bám nữa mà mượt mà nhanh lẹ mượt mà
+tốc độ tiệm cận tốc độ các chuyển động thật". The log confirms the 286 ESP fixes
+(dot=(0,0)px, fovPx=79 constant, tiny=0, no "VP: matrix lost") and quantifies
+the stutter itself: `aimView: … moved=59 still=98 of 166` — the crosshair stood
+still on ~40% of ticks while actively tracking.
+
+Four measured stutter sources, each mapped to log lines:
+1. THE INVISIBLE TOUCH FREEZE — the #275 ownSteer test compared the camera's
+   ABSOLUTE position against the ABSOLUTE position we commanded; the game
+   integrates only ~47% of each commanded step (kView=0.47 in the log), so
+   the camera always sits short of the command, the dot-product sign test
+   always failed and the loop declared "finger on the view" — a 0.15 s FULL
+   freeze (no quat write AND no camera write) every few ticks, never logged.
+2. ASSIST AllOn↔AllOff CHURN — "assist restored (lock lost)" / "assist YIELDS
+   while steering" flipped every 1–3 s as the lock switched between enemies;
+   each flip re-engaged the game's body pull for a moment = visible shake.
+3. THE TRUE PIN ON MOVING TARGETS — #281 pin = zero writes inside the snap
+   radius; a moving head drifted inside the zone with no write until it
+   crossed 1.5x, then the loop jumped — freeze-jump instead of tracking the
+   enemy's real motion.
+4. SCOPE-TRANSITION ESP BLINK (residual) — one blank per scope open
+   (`vpStale=1 … nFinite=14 … grace=0` — the 0.5 s latch expired INSIDE the
+   morph) and per scope close (`oob=14` — the held scoped matrix projected
+   every on-screen enemy outside and the instant-clear wiped all boxes).
+
+Fixes (Sources/FFCheat.mm + Sources/FFOverlay.mm):
+- Touch filter rewritten on VELOCITY direction: the camera's per-tick motion
+  is compared against the direction of OUR commanded step (the game's partial
+  integration moves the view the way we commanded = ours). Threshold
+  2.5→3°, hold 0.15→0.12 s, and a throttled log "aim(287): touch/gyro hold"
+  so a real finger event is finally visible in the log.
+- Assist restore requires BOTH no lock AND no enemy inside the ring for
+  0.6 s (new sAimCandAt287 clock, zeroed the moment trigger+scope release).
+  A target switch keeps the catch yielded continuously — no flip-flop during
+  a fight — while a genuine release/lock-loss still restores promptly.
+- Moving targets are GLIDED, not pinned: the target's measured speed (60 Hz
+  feet velocity / tracker) > 0.30 m/s → small proportional writes continue
+  inside the snap zone, so the crosshair follows the head's own real motion
+  (no prediction — the aim point stays the measured head, #250 intact). A
+  still target keeps the #281 true pin exactly (anti-rung preserved). The
+  center-hold skip is likewise disabled for moving targets.
+- Faster actuator: slew ramp 0.10→0.16 rad/tick (5.7→9.2°/tick²) and
+  reversal response 2→2.5×; per-tick step floor 5.7→8.0°/tick (quicker
+  catch-up on target switches); camera-channel loop gain 1.0→1.25 (closed
+  only ~half the residual per frame, kView≈0.47 — it visibly trailed).
+- ESP scope-transition residual: the box latch window is now a parameter —
+  2.5 s while the VP matrix is stale (scope-open morph), 0.5 s when healthy;
+  and for 0.4 s after any zoom change the oob path serves the latch instead
+  of clearing (the enemy did not leave the frame — the matrix was mid-morph).
+  Genuine exits still vanish instantly ("gone means gone" untouched).
+
+Expected in the next log: aimView moved≈still with viewErr converging in
+1–2 samples, no assist AllOn/AllOff flip during fights ("assist held yielded"),
+err dropping fast on target switches, ESP never blanking on scope flips.

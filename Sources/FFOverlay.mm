@@ -190,6 +190,7 @@ static int sBoxLatchN = 0;
 // FFESPBoxSmooth.
 static float sEspZoomPrev286 = 1.f;
 static BOOL  sEspZoomSnap286 = NO;
+static CFAbsoluteTime sEspZoomChgAt287 = 0;   // #287 — last zoom change (morph guard)
 
 static FFESPLatch *FFESPLatchFor(uint64_t ad, BOOL create) {
     FFESPLatch *freeS = NULL;
@@ -201,7 +202,8 @@ static FFESPLatch *FFESPLatchFor(uint64_t ad, BOOL create) {
     if (freeS) { sBoxLatchN++; return freeS; }
     return &sBoxLatch[ad % 32];   // full: evict by address hash
 }
-static BOOL FFESPBoxLatchTake(uint64_t ad, CFAbsoluteTime now, FFESPBox *out) {
+static BOOL FFESPBoxLatchTake(uint64_t ad, CFAbsoluteTime now, FFESPBox *out,
+                             float win) {
     FFESPLatch *l = FFESPLatchFor(ad, NO);
     // #278 — blink window 0.35 → 0.25 s: the latch exists for a PROJECTION
     // HICCUP on a visible enemy, not to keep a box alive after it left.
@@ -210,7 +212,13 @@ static BOOL FFESPBoxLatchTake(uint64_t ad, CFAbsoluteTime now, FFESPBox *out) {
     // blinks out. Genuine exits are unaffected — the sentinel/oob paths
     // CLEAR the latch instantly (they do not serve it), so "gone
     // means gone" is preserved exactly.
-    if (!l || l->ad != ad || (now - l->at) > 0.5) return NO;
+    // #287 — the window is now a PARAMETER: while the VP matrix itself
+    // is STALE (scope-open morph — the 18:19 log blanked 1-2 s with
+    // vpStale=1, nFinite=14, grace=0 because the 0.5 s latch expired
+    // INSIDE the morph) the caller passes 2.5 s, so the last good box
+    // stays visible until the new matrix lands. A healthy matrix keeps
+    // the short 0.5 s window exactly.
+    if (!l || l->ad != ad || (now - l->at) > win) return NO;
     *out = l->b;
     return YES;
 }
@@ -722,6 +730,7 @@ CGPoint FFESPHipProject(FFGameReader *reader, FFVector3 w,
         // sat at the top of the method resolved `reader` to read()).
         float zNow286 = [reader effectiveZoom];
         sEspZoomSnap286 = (fabsf(zNow286 - sEspZoomPrev286) > 0.04f);
+        if (sEspZoomSnap286) sEspZoomChgAt287 = tUp0;   // #287 morph guard
         sEspZoomPrev286 = zNow286;
     }
     // Validate the VP matrix against the CURRENT screen size, not the
@@ -889,7 +898,8 @@ CGPoint FFESPHipProject(FFGameReader *reader, FFVector3 w,
                     espOob++;
                     continue;
                 }
-                if (FFESPBoxLatchTake(p.address, tUp0, &bLat)) {
+                if (FFESPBoxLatchTake(p.address, tUp0, &bLat,
+                                      vpHealthy286 ? 0.5f : 2.5f)) {
                     [_scratch append:bLat];
                     [boxP addObject:p];
                     espGrace++;
@@ -926,7 +936,8 @@ CGPoint FFESPHipProject(FFGameReader *reader, FFVector3 w,
                     espTiny++;
                     continue;
                 }
-                if (FFESPBoxLatchTake(p.address, tUp0, &bLat)) {
+                if (FFESPBoxLatchTake(p.address, tUp0, &bLat,
+                                      vpHealthy286 ? 0.5f : 2.5f)) {
                     [_scratch append:bLat];
                     [boxP addObject:p];
                     espGrace++;
@@ -963,6 +974,27 @@ CGPoint FFESPHipProject(FFGameReader *reader, FFVector3 w,
                 if (FFESPRebuildFromHead(reader, p, VW, VH, tUp0, _scratch, boxP)) {
                     espGrace++;
                     continue;
+                }
+                // #287 — ZOOM-MORPH GUARD. The 18:19 log blanked on every
+                // scope CLOSE ("ESP blank … oob=14") because the held
+                // matrix was still the SCOPED one while the view had
+                // already zoomed out — every on-screen enemy projected
+                // outside and the instant-clear oob path wiped all 14
+                // boxes for a few frames. The enemy did NOT leave the
+                // frame; the matrix was mid-morph. For 0.4 s after any
+                // zoom change the oob path serves the latch instead of
+                // clearing — the box holds its last position until the
+                // settled matrix takes over, then snaps (no blink, no
+                // glide). A genuine exit (no zoom change around it) is
+                // still cleared INSTANTLY — the "gone means gone" rule
+                // is untouched.
+                if (sEspZoomChgAt287 > 0 && (tUp0 - sEspZoomChgAt287) < 0.40) {
+                    if (FFESPBoxLatchTake(p.address, tUp0, &bLat, 0.5f)) {
+                        [_scratch append:bLat];
+                        [boxP addObject:p];
+                        espGrace++;
+                        continue;
+                    }
                 }
                 FFESPBoxLatchClear(p.address);
                 espOob++;

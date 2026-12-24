@@ -178,6 +178,13 @@ static NSData *FFSilentWAVData(void) {
 // watchdog on the ESP tick reads this: no steer for 0.4 s and the
 // game's own catch is handed straight back (AllOn, Ban=0).
 static CFAbsoluteTime sSteerAt = 0;
+// #287 — the last tick an enemy was actually INSIDE the FOV ring while
+// the aim was engaged. The assist watchdog reads it so a TARGET SWITCH
+// (lock A dies, lock B appears next tick) is not treated as "lock
+// lost" — restoring the game's catch there re-engages its body pull
+// for a few hundred ms every switch, and the AllOn↔AllOff flip-flop
+// was itself a visible shake ("dật dật khi aim hoạt động").
+static CFAbsoluteTime sAimCandAt287 = 0;
 
 - (void)stop {
     _running = NO;
@@ -283,7 +290,24 @@ static CFAbsoluteTime sSteerAt = 0;
                         // must now be gone for 0.5 s before the catch is
                         // handed back: one yield per lock, one restore per
                         // real release.
-                        if (sLockGone284 == 0) {
+                        // #287 — A TARGET SWITCH IS NOT A RELEASE EITHER.
+                        // The 18:19 log restored the catch at 18:19:44 and
+                        // re-yielded at :45, :48, :49, :53 … — every enemy
+                        // dying/leaving the ring while another enemy stood
+                        // in it flipped the game's catch on and off, and
+                        // each flip is the game's body pull engaging for a
+                        // moment ("dật dật khi aim hoạt động"). The
+                        // restore now requires BOTH no lock AND no enemy
+                        // inside the ring for 0.6 s — a fight in progress
+                        // (candidates keep the clock fresh) stays yielded
+                        // continuously; a genuine release / empty frame
+                        // still restores promptly (sAimCandAt287 is
+                        // zeroed the moment the trigger+scope release, so
+                        // the release path is as fast as before).
+                        BOOL noCand287 = (tAw - sAimCandAt287 > 0.6);
+                        if (!noCand287) {
+                            sLockGone284 = 0;   // switch in progress — stay yielded
+                        } else if (sLockGone284 == 0) {
                             sLockGone284 = tAw;   // first sample without lock
                         } else if (tAw - sLockGone284 > 0.5) {
                             sLockGone284 = 0;
@@ -571,6 +595,7 @@ static FFMeasSlot *sMeasFind(uint64_t ent) {
         BOOL engageTrig = trigFire || holdFire || (trigAim != 0) || scopeByZoom;
         if (!engageTrig) {
             [reader ffSetAimLock:0];   // release the lock → game's catch returns
+            sAimCandAt287 = 0;         // #287 — real release: restore promptly
             if (nowT - sAimIdleLog > 4.0) {
                 sAimIdleLog = nowT;
                 void (^h)(NSString *) = reader.logHandler;
@@ -828,6 +853,10 @@ static FFMeasSlot *sMeasFind(uint64_t ent) {
                 best = p; bestWorld = pDist; bestDist = dist;
             }
         }
+        // #287 — feed the assist watchdog: an enemy is lockable RIGHT
+        // NOW (in-ring, gates passed). The catch must stay yielded
+        // across target switches while this keeps updating.
+        if (rOK > 0) sAimCandAt287 = nowT;
         // #258 — TELEPORT/RECYCLE UNSTICK. A target whose position jumps
         // > 25 m in one tick is not the body we locked (entity recycle,
         // respawn, death cam) — the 11:45 log sat ~3 s on a 94 m-jumped
@@ -1986,7 +2015,7 @@ static FFMeasSlot *sMeasFind(uint64_t ent) {
         if (snapDeg < 0.6f) snapDeg = 0.6f;   // #273: snap lands ON the head
         float residRad278 = 0.f;   // #278: live residual angle (sign self-heal + log)
         float maxStepRad = cfg.aimMaxTurnRate * 3.14159265f / 180.f * dt;
-        if (maxStepRad < 0.10f) maxStepRad = 0.10f;   // #277: floor 2.9→5.7°/tick
+        if (maxStepRad < 0.14f) maxStepRad = 0.14f;   // #287: floor 5.7→8.0°/tick — quicker catch-up on target switches (≈480°/s)
         // #275/#278 — a lock may start far off the crosshair: keep the
         // 5.7°-floor above and allow the configured cap to do the rest.
         // ============================================================
@@ -2671,6 +2700,9 @@ static FFMeasSlot *sMeasFind(uint64_t ent) {
         // ---- the step ---------------------------------------------------
         float q[4];
         float err = 0.f;                 // telemetry: applied step (rad)
+        // #287 — the signed step we commanded THIS tick (consumed by the
+        // touch filter below to tell OUR steering from a finger).
+        static float sCmdDeltaYaw287 = 0.f, sCmdDeltaPitch287 = 0.f;
         // ============================================================
         // #210 — FOCAL SELF-CALIBRATION: the commanded step was 5–10× the
         // real error, which is why the crosshair never DWELLED on the head.
@@ -2700,6 +2732,7 @@ static FFMeasSlot *sMeasFind(uint64_t ent) {
         // log line are REMOVED ("xoá bỏ code logic thừa").
         float focalUseX = focalX, focalUseY = focalY;
         BOOL snapFlag278 = NO, dampFlag278 = NO, pinSkip281 = NO;   // #278/#281 telemetry
+        BOOL tgtMoving287 = NO;   // #287 — target's own measured speed decides pin vs glide
         if (haveScreen && haveFocal) {
             // ============================================================
             // #278 — THE CROSSHAIR MOVEMENT, REWRITTEN. The desired step
@@ -2790,6 +2823,28 @@ static FFMeasSlot *sMeasFind(uint64_t ent) {
             if (sPinnedAddr281 != best.address) {   // target change = fresh pin state
                 sPinned281 = NO; sPinnedAddr281 = best.address;
             }
+            // #287 — MOVING TARGETS ARE GLIDED, NOT PINNED. The true pin
+            // (#281, zero writes inside the snap radius) is right for a
+            // STANDING enemy — it is what killed the "rung rung" on the
+            // head. But a moving head drifts inside the snap zone with no
+            // write at all until it crosses 1.5x, then the loop jumps —
+            // "dật dật khi tâm cố bám" and the crosshair visibly lags the
+            // enemy's real motion (user: "tốc độ tiệm cận tốc độ các
+            // chuyển động thật"). The target's own speed (60 Hz feet
+            // velocity, tracker when fresh) decides: > 0.30 m/s = moving
+            // → the crosshair keeps WRITING small proportional steps
+            // inside the zone (glide with the real motion); ≤ 0.30 m/s =
+            // still → the true pin stays exactly as before.
+            float tgtSpd287 = sqrtf(sLeadLastA[0] * sLeadLastA[0] +
+                                    sLeadLastA[1] * sLeadLastA[1] +
+                                    sLeadLastA[2] * sLeadLastA[2]);
+            if (sTrkHave) {
+                float ts287 = sqrtf(sTrkVel[0] * sTrkVel[0] +
+                                    sTrkVel[1] * sTrkVel[1] +
+                                    sTrkVel[2] * sTrkVel[2]);
+                if (ts287 > tgtSpd287) tgtSpd287 = ts287;
+            }
+            tgtMoving287 = (tgtSpd287 > 0.30f);
             BOOL inSnap278;
             if (sPinned281) {
                 inSnap278 = residPx281 <= snapPx278 * 1.5f;   // exit hysteresis
@@ -2844,20 +2899,37 @@ static FFMeasSlot *sMeasFind(uint64_t ent) {
                 ? fabsf(lp.worldPos.y - sOwnY278) / dtS : 0.f;
             sOwnY278 = lp.worldPos.y; sOwnYHave278 = YES;
             BOOL ownAir278 = ownVy278 > 1.5f;
-            float maxAccel = 0.10f * (dtS * 60.f);   // ≈5.7°/tick per tick ramp
-            if (maxAccel < 0.04f) maxAccel = 0.04f;
+            // #287 — FASTER SLEW RAMP (user: "mượt mà nhanh lẹ … tốc
+            // độ tiệm cận tốc độ các chuyển động thật"): 0.10→0.16 rad
+            // per tick of growth (5.7→9.2°/tick²) so the crosshair reaches
+            // a strafer's speed in 1-2 ticks instead of 3-4, and the
+            // reversal response 2→2.5× so a juking enemy is followed
+            // without the old visible lag-then-catch burst.
+            float maxAccel = 0.16f * (dtS * 60.f);   // ≈9.2°/tick per tick ramp
+            if (maxAccel < 0.05f) maxAccel = 0.05f;
             if (ownAir278) maxAccel *= 0.6f;
             float stepYaw, stepPit;
             if (inSnap278) {
-                // snap bypasses the slew shaper — pin to the head NOW,
-                // and reset the shaper at the pin (no stale ramp).
-                stepYaw = desYaw; stepPit = desPit;
-                sStepYaw = 0.f; sStepPit = 0.f;
-                pinSkip281 = YES;   // #281 — a real pin: zero writes while ON the head
+                if (tgtMoving287) {
+                    // #287 — GLIDE WITH THE REAL MOTION: the enemy is
+                    // moving, so keep writing — a gentle proportional step
+                    // tracks the head's own speed without chasing its bob
+                    // (the residual is small inside the zone, and the
+                    // slew shaper below still smooths each step).
+                    float g287 = 0.85f;
+                    stepYaw = desYaw * g287; stepPit = desPit * g287;
+                    sStepYaw = stepYaw; sStepPit = stepPit;
+                } else {
+                    // snap bypasses the slew shaper — pin to the head NOW,
+                    // and reset the shaper at the pin (no stale ramp).
+                    stepYaw = desYaw; stepPit = desPit;
+                    sStepYaw = 0.f; sStepPit = 0.f;
+                    pinSkip281 = YES;   // #281 — a real pin: zero writes while ON the head
+                }
             } else {
                 float ay = maxAccel, ap = maxAccel;
-                if (desYaw * sStepYaw < 0.f) ay *= 2.f;   // reversal: faster
-                if (desPit * sStepPit < 0.f) ap *= 2.f;
+                if (desYaw * sStepYaw < 0.f) ay *= 2.5f;   // reversal: #287 faster still
+                if (desPit * sStepPit < 0.f) ap *= 2.5f;
                 float dys278 = desYaw - sStepYaw;
                 float dps278 = desPit - sStepPit;
                 if (dys278 > ay) dys278 = ay; else if (dys278 < -ay) dys278 = -ay;
@@ -2899,6 +2971,8 @@ static FFMeasSlot *sMeasFind(uint64_t ent) {
             FFQuatNormalize(q);
             err = sqrtf(stepYaw * stepYaw + stepPit * stepPit);   // applied step (rad)
             sPrevStepDeg = err * 57.29578f;   // #209: input of the k estimator
+            sCmdDeltaYaw287 = stepYaw;        // #287 — commanded direction
+            sCmdDeltaPitch287 = stepPit;
         } else {
             // #162 (user: "xoá hẳn absolute resolve"): the absolute
             // quaternion solve is GONE. It built a direction from the world
@@ -2954,7 +3028,7 @@ static FFMeasSlot *sMeasFind(uint64_t ent) {
         // the head ("cà giật"); the loop re-engages the moment recoil
         // or the target's own motion re-opens the residual.
         if (!canSkip && haveScreen && sAimStuck &&
-            errPx >= 0.f && errPx < 1.2f) {   // #273: 2.5→1.2 px — keep tightening onto the head
+            errPx >= 0.f && errPx < 1.2f && !tgtMoving287) {   // #273: 2.5→1.2 px — keep tightening onto the head; #287: a MOVING head is glided, never frozen
             float slx = sLeadLastA[0], sly = sLeadLastA[1], slz = sLeadLastA[2];
             if (sqrtf(slx * slx + sly * sly + slz * slz) < 0.5f) canSkip = YES;
         }
@@ -2994,34 +3068,84 @@ static FFMeasSlot *sMeasFind(uint64_t ent) {
         static CFAbsoluteTime sTouchHoldAt = 0;
         BOOL touchHold = NO;
         BOOL tTorn279 = (tVyaw == 0.f && tVpitch == 0.f);   // #279: torn read
+        // #287 — THE INVISIBLE FREEZE. The 18:19 log steered with
+        // moved=59 still=98 of 166 ("dật dật khi aim hoạt động và di
+        // chuyển tâm"): the #275 ownSteer test compared the camera's
+        // ABSOLUTE position against the ABSOLUTE position we commanded
+        // — but the game integrates only ~50 % of every commanded step
+        // (kView=0.47), so the camera ALWAYS sits several degrees short
+        // of sCmdYaw, uDy always points BACKWARD against our own last
+        // step, the dot-product sign test failed and the loop declared
+        // "finger on the view" — a 0.15 s FULL freeze (no quat write,
+        // no camera write) every few ticks, invisible in the log. The
+        // test now compares the camera's per-tick VELOCITY direction
+        // against the direction of OUR last commanded step: the game's
+        // partial integration moves the view the way we commanded (even
+        // at half size) = our own steer; a finger/gyro moves the view
+        // when we commanded nothing, or against the commanded direction.
+        // Threshold 2.5→3° and the hold 0.15→0.12 s. Throttled log added
+        // so a REAL touch event is visible in the next session.
+        static float sViewPrevYaw287 = 0.f, sViewPrevPitch287 = 0.f;
+        static BOOL  sViewPrevHave287 = NO;
         if (tCamOK && !tTorn279 && sCmdHave && !trigFire) {
             float uDy = tVyaw - sCmdYaw, uDp = tVpitch - sCmdPitch;
             float uMag = sqrtf(uDy * uDy + uDp * uDp);
-            if (uMag > 0.0436f) {   // >2.5°
-                // #275 — OUR OWN SPIN IS NOT A FINGER. The game integrates
-                // only a FRACTION of each commanded step (#209: k≈0.1-0.6),
-                // so the camera always sits short of sCmdYaw/sCmdPitch after
-                // our own drive — the old test flagged THAT as touch and
-                // yielded every few ticks while steering (the 22:13 log's
-                // constant "assist YIELDS while steering"). A finger/gyro
-                // moves the view somewhere we did NOT command: motion in the
-                // same direction as our last commanded step, within ~1.35x
-                // of its size, is our own steer.
+            float vDy = sViewPrevHave287 ? (tVyaw - sViewPrevYaw287) : 0.f;
+            float vDp = sViewPrevHave287 ? (tVpitch - sViewPrevPitch287) : 0.f;
+            if (uMag > 0.0524f) {   // >3°
                 float cDy = sCmdYaw - sCmdPrevYaw;
                 float cDp = sCmdPitch - sCmdPrevPitch;
                 float cMag = sqrtf(cDy * cDy + cDp * cDp);
-                BOOL ownSteer = (cMag > 1e-4f) &&
-                                ((uDy * cDy + uDp * cDp) > 0.f) &&
-                                (uMag <= cMag * 1.35f + 0.02f);
-                if (!ownSteer) sTouchHoldAt = nowT;
+                float vMag = sqrtf(vDy * vDy + vDp * vDp);
+                // the direction we commanded THIS tick (the step below is
+                // already computed): if we commanded ~nothing, any real
+                // view motion is a finger.
+                float cmdDy287 = sCmdDeltaYaw287, cmdDp287 = sCmdDeltaPitch287;
+                float cmdMag287 = sqrtf(cmdDy287 * cmdDy287 +
+                                        cmdDp287 * cmdDp287);
+                BOOL ownDir;
+                if (cmdMag287 > 1e-4f) {
+                    ownDir = ((vDy * cmdDy287 + vDp * cmdDp287) > 0.f) &&
+                             (vMag <= cmdMag287 * 1.6f + 0.02f);
+                } else {
+                    // commanded nothing this tick — the only legitimate
+                    // motion is the game finishing the PREVIOUS command
+                    ownDir = (cMag > 1e-4f) &&
+                             ((vDy * cDy + vDp * cDp) > 0.f) &&
+                             (vMag <= cMag * 1.35f + 0.02f);
+                }
+                if (!ownDir) {
+                    sTouchHoldAt = nowT;
+                    static CFAbsoluteTime sTouchLog287 = 0;
+                    if (nowT - sTouchLog287 > 3.0) {
+                        sTouchLog287 = nowT;
+                        void (^hTc)(NSString *) = reader.logHandler;
+                        if (hTc) hTc([NSString stringWithFormat:
+                            @"aim(287): touch/gyro hold — view moved %.1f° off "
+                            @"the commanded path (user input respected)",
+                            (double)(uMag * 57.29578f)]);
+                    }
+                }
             }
         }
-        if (nowT - sTouchHoldAt < 0.15) {
+        if (tCamOK && !tTorn279) {
+            sViewPrevYaw287 = tVyaw; sViewPrevPitch287 = tVpitch;
+            sViewPrevHave287 = YES;
+        }
+        if (nowT - sTouchHoldAt < 0.12) {
             touchHold = YES;
             if (tCamOK) { sCmdPrevYaw = sCmdYaw; sCmdPrevPitch = sCmdPitch;
                           sCmdYaw = tVyaw; sCmdPitch = tVpitch; sCmdHave = YES; }
         }
         if (touchHold) canSkip = YES;   // finger on the view — don't fight it
+        // #287 — the commanded direction is cleared ONLY when the loop
+        // truly commanded nothing this tick (held/torn/pinned/touch).
+        // The identical-value and center-hold skips keep their previous
+        // command alive — the game is still integrating it, so motion
+        // in that direction is OURS, not a finger.
+        if (sCamTorn279 || sPivotTorn || touchHold || pinSkip281) {
+            sCmdDeltaYaw287 = 0.f; sCmdDeltaPitch287 = 0.f;
+        }
 
         if (!canSkip) {
             if (![mem write:aimAddr from:q size:16]) {
@@ -3156,8 +3280,14 @@ static FFMeasSlot *sMeasFind(uint64_t ent) {
                 float rdx = (float)tScr.x - (float)screenCenter.x;   // + = target right
                 float rdy = (float)tScr.y - (float)screenCenter.y;   // + = target below
                 // +yaw = turn right, +pitch = up (view convention)
-                float dYaw   =  (float)sCamDSignY * gain * atanf(rdx / focalX);
-                float dPitch = -(float)sCamDSignP * gain * atanf(rdy / focalY);
+                // #287 — camLoop gain 1.0→1.25: the camera channel closed
+                // only ~half the residual per game frame (kView≈0.47) and
+                // visibly trailed a moving head. A mild 1.25 boost tightens
+                // the follow without overshoot (the command is re-derived
+                // from the LIVE camera every tick, so it self-corrects).
+                float gain287 = gain * 1.25f;
+                float dYaw   =  (float)sCamDSignY * gain287 * atanf(rdx / focalX);
+                float dPitch = -(float)sCamDSignP * gain287 * atanf(rdy / focalY);
                 if (fabsf(dYaw) > maxStepRad)
                     dYaw = (dYaw > 0.f ? maxStepRad : -maxStepRad);
                 if (fabsf(dPitch) > maxStepRad)
