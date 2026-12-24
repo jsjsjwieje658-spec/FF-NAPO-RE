@@ -760,20 +760,37 @@ static FFMeasSlot *sMeasFind(uint64_t ent) {
             float dx = (float)hs.x - (float)screenCenter.x;
             float dy = (float)hs.y - (float)screenCenter.y;
             float dist = sqrtf(dx * dx + dy * dy);
-            // #275 — THE DEVIATION LIMIT IS GONE (user order: "xoá bỏ giới
-            // hạn lệch"). The 22:34 log shows the ring rejecting every real
-            // head: `coneRej=1 … nearCone=e  dien  k15 d=172px` while the ESP
-            // was drawing that enemy's box right in front of the camera.
-            // The FOV ring stays a VISUAL only (its size never changes in
-            // play — the user's standing order); a candidate now only needs
-            // a REAL measured head that projects in front of the camera.
-            // `dist` still breaks ties and feeds the log.
-            if (dist > fovPx) {
-                rCone++;   // outside the visual ring — diagnostic only now
+            // #277 — HEAD-IN-FOV-RING ONLY (user order: "sửa aim bot để
+            // aim chỉ aim với các địch có head ở trong vòng fov"). Build-275
+            // removed the deviation limit entirely, and the 10:01 log shows
+            // exactly what that produced: the lock steered at heads 100–
+            // 6600 px OUTSIDE the 92 px ring (`scr=(6653,64) err=44.9deg`,
+            // `scr=(66,247) err=40.6deg`, `scr=(-135,208)`) — long slow
+            // slews onto off-ring heads that also starved the catch speed.
+            // The order is explicit and newest, so the ring is a HARD GATE
+            // again: a candidate is lockable ONLY while its MEASURED head
+            // projects inside the same circle the overlay draws (the ring
+            // radius and this test come from the one function
+            // aimRadiusPxForFov — "the drawn ring and the lock cone can
+            // never disagree"; the ring is hip-space, so the gate is the
+            // same ANGLE scoped or hip-fire).
+            // The user's aimFov setting still drives the ring size (and
+            // therefore this gate) — that is the user-controlled knob.
+            // Anti-flicker: the CURRENT lock survives up to 15 % outside
+            // the ring so a head sitting exactly on the edge does not
+            // drop/re-lock every tick; a NEW lock must be strictly inside.
+            // Engage is unchanged (fire/scope only) — this gate decides
+            // WHO is lockable, never WHEN the aim runs.
+            BOOL inRing277  = (dist <= fovPx);
+            BOOL keepBand277 = (p.address == sAimLockAd) &&
+                               (dist <= fovPx * 1.15f);
+            if (!inRing277 && !keepBand277) {
+                rCone++;   // #277 — real rejection: head outside the ring
                 if (dist < nearConeDist) {
                     nearConeDist = dist;
                     nearConeName = p.name;
                 }
+                continue;   // not lockable this tick
             }
             rOK++;
             if (p.address == sAimLockAd) {
@@ -1811,6 +1828,20 @@ static FFMeasSlot *sMeasFind(uint64_t ent) {
             float ddy = (float)tScr.y - (float)screenCenter.y;
             float e0 = sqrtf(ddx * ddx + ddy * ddy);
             float band = MAX((focalY > 1.f ? focalY * 0.05f : 16.f), 16.f);
+            // #277 — A MOVING TARGET GETS THE FULL GAIN SOONER (user:
+            // "bắt vào đầu lúc địch di chuyển ok hơn"). The residual a
+            // running enemy re-opens every tick sits in the MID bands, so
+            // the loop closed only 68–85 %/tick and trailed the head for
+            // seconds (10:01 log: spd=4.9m/s while viewErr=15° held).
+            // When the MEASURED velocity EMA says the target is moving,
+            // the band thresholds halve — a small residual already snaps
+            // at gain 1.0. This is gain on the LIVE measured residual
+            // only: NO lead offset is added to the aim point (#250 ban
+            // on prediction stands — the point stays the head coordinate).
+            float tgtSpd277 = sqrtf(sLeadLastA[0] * sLeadLastA[0] +
+                                    sLeadLastA[1] * sLeadLastA[1] +
+                                    sLeadLastA[2] * sLeadLastA[2]);
+            if (tgtSpd277 > 0.8f) band *= 0.5f;
             // #219 — band gains raised (0.65→0.80, 0.45→0.60): mid-range
             // residuals now close in 2–3 ticks instead of 4–6, which is
             // the "aim chặt hơn" the ask is about. Still capped at 1.0 —
@@ -1820,7 +1851,7 @@ static FFMeasSlot *sMeasFind(uint64_t ent) {
             else if (e0 > band * 0.4f) gain = MAX(gain, 0.68f);   // #273: 0.60→0.68
         }
         float maxStepRad = cfg.aimMaxTurnRate * 3.14159265f / 180.f * dt;
-        if (maxStepRad < 0.05f) maxStepRad = 0.05f;   // ≥2.9° per tick (~170°/s)
+        if (maxStepRad < 0.10f) maxStepRad = 0.10f;   // #277: floor 2.9→5.7°/tick
         // #275 — the deviation limit is gone, so a lock can start 200+ px
         // off the crosshair: allow up to ~7°/tick while the residual is
         // large (small corrections keep the smooth cap above).
@@ -2862,7 +2893,7 @@ static FFMeasSlot *sMeasFind(uint64_t ent) {
             if (nowT - sCandLogAt > 6.0) {
                 sCandLogAt = nowT;
                 h([NSString stringWithFormat:
-                    @"aim(245) gates: players=%lu alive-rej=%d self-rej=%d mate-rej=%d far-rej=%d meas-rej=%d off-rej=%d cone-rej=%d candidates=%d fovPx=%.0f center=(%.0f,%.0f) eye=%.2f bone=%d adsEdges=%d trueSwaps=%d noSwaps=%d",
+                    @"aim(245) gates: players=%lu alive-rej=%d self-rej=%d mate-rej=%d far-rej=%d meas-rej=%d off-rej=%d ring-rej=%d candidates=%d fovPx=%.0f center=(%.0f,%.0f) eye=%.2f bone=%d adsEdges=%d trueSwaps=%d noSwaps=%d",
                     (unsigned long)players.count, rAlive, rSelf, rMate, rFar, rNoMeas, rOff, rCone, rOK,
                     fovPx, screenCenter.x, screenCenter.y,
                     [reader camEyeY], co ? 1 : 0,

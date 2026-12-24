@@ -1365,3 +1365,13 @@ why=2 = project() `z < 0.5` (behind / too close). When the camera pose was rejec
 FFDeathSlot gains mvLogAt; the CLEARED log is throttled per entity to 1/5 s (unlatch behavior unchanged).
 
 All standing invariants held: no fabricated coordinates, no lead offset on aim point, scope/fire-only engage (scope detection via measured zoom = the user's own unconditional scope order), visual-ring-only aimFov, wrong-serve-worse-than-no-serve.
+
+## Build 277 — aim faster onto the head (esp. moving enemies) + aim ONLY at heads inside the FOV ring
+
+10:01 log (276) showed the aim locking heads FAR outside the drawn ring — `scr=(6653,64) err=44.9deg`, `scr=(66,247) err=40.6deg`, `scr=(-135,208)`, `dist=39m` — and every lock started with a 15–45° residual. The game integrates our aim-quat write at ~4.6°/tick (aimChk: small commands land exactly, `dView=0.0`; large ones are clamped, `dView=33.2 / -82.8`), so catch speed was bounded by the STARTING residual, not by the loop. Both user asks are solved at the source:
+
+1. **HEAD-IN-FOV-RING ONLY** (user: "aim chỉ aim với các địch có head ở trong vòng fov"). The ring is a HARD GATE again: a candidate is lockable only while its MEASURED head projects inside the same circle the overlay draws (fovPx from aimRadiusPxForFov — one function feeds both, hip space = same angle scoped or hip-fire). The current lock keeps a 1.15× anti-flicker band; a NEW lock must be strictly inside. The user's aimFov setting still drives the ring size (= this gate). Engage unchanged (fire/scope only) — the gate decides WHO, never WHEN. 275's "deviation limit gone" is refined: no angle-based deviation limit, but ring containment (explicit newest order) decides lockability. If no in-ring head exists while engaged → no steering (wrong-serve-worse-than-no-serve).
+2. **FASTER CATCH** — with the gate the starting residual is ≤ ring radius (~7.5° half-angle) instead of 15–45°, so the game's own ~4.6°/tick view integration lands the crosshair in 1–3 ticks. Plus: **moving targets get full gain sooner** — when the MEASURED velocity EMA > 0.8 m/s the gain band thresholds halve, so a running enemy's re-opened residual closes at gain 1.0 within a few px (gain on the LIVE measured residual only — the #250 no-lead-on-aim-point ban stands; the point stays the measured head coordinate). And the per-tick step floor raised 2.9→5.7°/tick for configs with a low aimMaxTurnRate.
+3. Gates log label `cone-rej` → `ring-rej` (now a real rejection count).
+
+276 fixes confirmed live in this log: fireDiag healthy in-match (fb/cb=1 → fire=1), scope zoom engage works (scoped=1), "UIBaseScene.Instance/static not ready … klass kept" only in lobby, deathLatch throttled, why=2 ESP blanks gone at close range (boxes=13 drawn=13).
