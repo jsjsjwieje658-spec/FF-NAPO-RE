@@ -10335,9 +10335,16 @@ int FFRosterDeadForEntity(uint64_t addr);
                     if (!p.alive || p.charDead) {
                         // #276 — per-entity log throttle: the training-ground
                         // respawn churn printed this 30× in 2 minutes.
+                        // #279 — a GLOBAL gate too: the 11:12 log still had
+                        // ~35 of these lines in 90 s (15 respawning entities
+                        // × per-entity 5 s). One line per 3 s total, per-
+                        // entity spacing raised to 8 s.
                         CFAbsoluteTime tMl = CFAbsoluteTimeGetCurrent();
-                        if (ds && (tMl - ds->mvLogAt) > 5.0) {
+                        static CFAbsoluteTime sMvLogAll279 = 0;
+                        if (ds && (tMl - ds->mvLogAt) > 8.0 &&
+                            (tMl - sMvLogAll279) > 3.0) {
                             ds->mvLogAt = tMl;
+                            sMvLogAll279 = tMl;
                             [self log:[NSString stringWithFormat:
                                 @"deathLatch CLEARED by movement: %@ e=0x%llX moved=%.1fm — alive again",
                                 p.name.length ? p.name : @"?",

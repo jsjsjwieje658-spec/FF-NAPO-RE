@@ -1227,6 +1227,33 @@ static FFMeasSlot *sMeasFind(uint64_t ent) {
                                 CFAbsoluteTime la8 = nowT - (CFAbsoluteTime)lg8;
                                 if (la8 > at8) { hh8 = lh8; at8 = la8; has8 = YES; fromMs8 = NO; }
                             }
+                            // #279 — THE PUMP'S PER-ENTITY HEAD IS A FIRST-
+                            // CLASS SOURCE HERE. The 11:12 log held the aim
+                            // for 22+ s (`NO measured head … hold[age]=59,
+                            // cacheAge=22.56 trkAge=-1.00`) on static-rig
+                            // bodies: rung 0's bone read fails ("UMA rig
+                            // static"), the tracker ring has no entry, the
+                            // pose chain is lat-rejected — while the ESP
+                            // pump measured that very body on most ticks
+                            // (`posePos: … fresh=8406/9863`) and ffLastHead-
+                            // For serves it (the overlay's dot is drawn from
+                            // it). The old rung 8 only consulted the single
+                            // lock slot + the aim's own cache, so the pump's
+                            // fresh measured coordinate never reached the
+                            // aim. Same measured-only standard, same dy/
+                            // column gates below.
+                            {
+                                FFVector3 lhP = {0.f, 0.f, 0.f};
+                                float lgP = 0.f;
+                                BOOL hasP = [reader ffLastHeadFor:t.address
+                                                            head:&lhP ageS:&lgP];
+                                if (hasP) {
+                                    CFAbsoluteTime laP = nowT - (CFAbsoluteTime)lgP;
+                                    if (laP > at8) {
+                                        hh8 = lhP; at8 = laP; has8 = YES; fromMs8 = NO;
+                                    }
+                                }
+                            }
                             float age8 = has8 ? (float)(nowT - at8) : 99.f;
                             float d8 = hh8.y - wp.y;
                             float l8 = sqrtf((hh8.x - wp.x) * (hh8.x - wp.x) +
@@ -1257,7 +1284,7 @@ static FFMeasSlot *sMeasFind(uint64_t ent) {
                             // failed bound falls back to the old as-is +
                             // column-gate behaviour (wrong serve is worse
                             // than no serve).
-                            if (has8 && fromMs8 && age8 < 3.0f) {
+                            if (has8 && fromMs8 && age8 < 10.0f) {   // #279: 3→10 s (bound scales with age)
                                 float fdx = wp.x - ms8->feet.x;
                                 float fdy = wp.y - ms8->feet.y;
                                 float fdz = wp.z - ms8->feet.z;
@@ -1299,10 +1326,19 @@ static FFMeasSlot *sMeasFind(uint64_t ent) {
                             // a still body keeps it. The stale tier
                             // (age ≥ 3 s) tightens the column to 0.60 m —
                             // a point that old must sit right on the body.
-                            if (has8 && age8 < 15.0f &&
-                                d8 > 0.28f && d8 < 2.35f &&
-                                (age8 < 3.0f ? (l8 < 0.75f)
-                                             : (l8 < 0.60f))) {
+                            // #279 — A STILL BODY KEEPS ITS MEASURED
+                            // COORDINATE. The 15 s cap aged out valid heads
+                            // of standing enemies (`hold[age]=59` while the
+                            // user was scoped on a motionless target) and
+                            // the column test had already proven the point
+                            // still sits on the body. The column gate IS
+                            // the drift detector; a 60 s tier with a TIGHTER
+                            // column (0.45 m) lets a genuinely still body
+                            // keep serving instead of holding forever.
+                            if (has8 && d8 > 0.28f && d8 < 2.35f &&
+                                ((age8 < 15.0f &&
+                                  (age8 < 3.0f ? (l8 < 0.75f) : (l8 < 0.60f))) ||
+                                 (age8 < 60.0f && l8 < 0.45f))) {
                                 t.headPos    = hh8;
                                 t.headHeight = d8;
                                 t.headBoneOK = YES;
@@ -1846,13 +1882,43 @@ static FFMeasSlot *sMeasFind(uint64_t ent) {
         // by the time this value is used, so a spectate/dead camera
         // cannot leak into a write.
         // ============================================================
+        // #279 — set YES when the camera yaw/pitch read is a TORN (0,0)
+        // sample this tick (see the anchor block below); consumed at the
+        // write gate.
+        static BOOL sCamTorn279 = NO;
         {
             float cyA = 0.f, cpA = 0.f;
+            sCamTorn279 = NO;
             if ([reader camYawPitchYaw:&cyA pitch:&cpA]) {
-                float qv[4];
-                FFAimCoreQuatFromYawPitch(cyA * 57.2957795f,
-                                          -cpA * 57.2957795f, qv);
-                for (int i = 0; i < 4; i++) cur[i] = qv[i];
+                // #279 — A TORN (0,0) CAMERA READ IS NOT A VIEW. The 11:12
+                // log teleported 90 m (respawn), camYawPitchYaw returned
+                // EXACT (0.0,0.0), cur was anchored to the identity and
+                // the loop wrote yaw=+140.9 with viewErr=140.9 — the view
+                // yanked around on a garbage anchor (exactly the "giật"
+                // the user feels). A real camera never reads exactly 0,0;
+                // an exact-zero sample right after a teleport is torn.
+                // Keep the memory anchor and HOLD THE WRITE this tick —
+                // a wrong serve is worse than no serve.
+                static BOOL sSeenYP279 = NO;
+                static float sLastYaw279 = 0.f, sLastPit279 = 0.f;
+                BOOL torn279 = (cyA == 0.f && cpA == 0.f &&
+                                (!sSeenYP279 || sLastYaw279 != 0.f ||
+                                 sLastPit279 != 0.f));
+                if (torn279) {
+                    sCamTorn279 = YES;
+                    static CFAbsoluteTime sTornLog279 = 0;
+                    if (nowT - sTornLog279 > 2.0) {
+                        sTornLog279 = nowT;
+                        void (^hT279)(NSString *) = reader.logHandler;
+                        if (hT279) hT279(@"aim: camera yaw/pitch read TORN (0,0) — anchor kept, write held");
+                    }
+                } else {
+                    float qv[4];
+                    FFAimCoreQuatFromYawPitch(cyA * 57.2957795f,
+                                              -cpA * 57.2957795f, qv);
+                    for (int i = 0; i < 4; i++) cur[i] = qv[i];
+                    sLastYaw279 = cyA; sLastPit279 = cpA; sSeenYP279 = YES;
+                }
             }
         }
 
@@ -2719,6 +2785,9 @@ static FFMeasSlot *sMeasFind(uint64_t ent) {
         // viewErr=155° right after a 43 m camera teleport) — exactly the
         // "aim vào chỗ khác" the user bans. Hold the write one tick; the
         // loop re-engages on the first stable frame.
+        // #279 — torn camera yaw/pitch → no write this tick (same rule
+        // as the torn pivot above: a wrong serve is worse than no serve).
+        if (sCamTorn279) canSkip = YES;
         if (sPivotTorn) {
             canSkip = YES;
             static CFAbsoluteTime sPTLog = 0;
@@ -2745,7 +2814,8 @@ static FFMeasSlot *sMeasFind(uint64_t ent) {
         static BOOL sCmdHave = NO;
         static CFAbsoluteTime sTouchHoldAt = 0;
         BOOL touchHold = NO;
-        if (tCamOK && sCmdHave && !trigFire) {
+        BOOL tTorn279 = (tVyaw == 0.f && tVpitch == 0.f);   // #279: torn read
+        if (tCamOK && !tTorn279 && sCmdHave && !trigFire) {
             float uDy = tVyaw - sCmdYaw, uDp = tVpitch - sCmdPitch;
             float uMag = sqrtf(uDy * uDy + uDp * uDp);
             if (uMag > 0.0436f) {   // >2.5°

@@ -235,6 +235,35 @@ static void FFESPBoxSmooth(uint64_t ad, FFESPBox *b, CFAbsoluteTime now) {
     b->height = l->b.height + (b->height - l->b.height) * aSize;
 }
 
+// #279 — FEET-GARBAGE REBUILD. During respawn waves the entity's feet/
+// worldPos read collapses (corpse teleport) while the MEASURED head still
+// projects fine — the dot is drawn from it and stays on screen. The feet-
+// based box then computes bh<2 (tiny) or lands off-screen (oob) and the
+// whole ESP blanked ("ESP blank … tiny=13"). When that happens, rebuild the
+// box anchored at the head point itself, sized by the last MEASURED box of
+// this entity (both real measured entries — no fabricated coordinates).
+// Returns YES when a rebuilt box was appended.
+static BOOL FFESPRebuildFromHead(FFGameReader *reader, FFPlayer *p,
+                                 CGFloat VW, CGFloat VH, CFAbsoluteTime now,
+                                 FFESPFrame *scratch, NSMutableArray *boxP) {
+    if (!(p.headMeasAt > 0 && (now - p.headMeasAt) < 3.0)) return NO;
+    if (!(p.headPos.y > p.worldPos.y + 0.25f)) return NO;
+    CGPoint hp = FFESPProject(reader, p.headPos, VW, VH);
+    if (!isfinite(hp.x) || !isfinite(hp.y)) return NO;
+    if (hp.x < 0 || hp.x > VW || hp.y < 0 || hp.y > VH) return NO;  // head off-screen too → genuinely gone
+    FFESPLatch *l = FFESPLatchFor(p.address, NO);
+    if (!(l && l->ad == p.address && (now - l->at) < 2.0)) return NO;
+    if (l->b.width < 6.f || l->b.height < 10.f) return NO;
+    FFESPBox nb = l->b;
+    nb.x = (float)hp.x - nb.width * 0.5f;
+    nb.y = (float)hp.y;
+    FFESPBoxSmooth(p.address, &nb, now);
+    [scratch append:nb];
+    [boxP addObject:p];
+    FFESPBoxLatchPut(p.address, nb, now);
+    return YES;
+}
+
 @implementation FFESPView {
     dispatch_source_t        _pump;        // #97 single 60 Hz GCD timer
     FFESPFrame              *_scratch;     // built on FFESPQueue
@@ -745,7 +774,9 @@ CGPoint FFESPHipProject(FFGameReader *reader, FFVector3 w,
                     [boxP addObject:p];
                     espGrace++;
                 } else {
-                    FFESPBoxLatchClear(p.address);
+                    // #279 — keep the latch: a torn projection read is
+                    // not an exit (only the oob path clears — the enemy's
+                    // head genuinely left the viewport).
                     espNonFinite++;
                 }
                 continue;
@@ -760,12 +791,19 @@ CGPoint FFESPHipProject(FFGameReader *reader, FFVector3 w,
             // a non-finite rect and crash the draw (jetsam). `bh < 2` alone is
             // NOT enough because NaN < 2 is false.
             if (!isfinite(bh) || !isfinite(bw) || bh < 2) {
+                // #279 — feet garbage: try the head-anchored rebuild first.
+                if (FFESPRebuildFromHead(reader, p, VW, VH, tUp0, _scratch, boxP)) {
+                    espGrace++;
+                    continue;
+                }
                 if (FFESPBoxLatchTake(p.address, tUp0, &bLat)) {
                     [_scratch append:bLat];
                     [boxP addObject:p];
                     espGrace++;
                 } else {
-                    FFESPBoxLatchClear(p.address);
+                    // #279 — do NOT clear the latch on a tiny projection:
+                    // the size memory feeds the head-rebuild on the next
+                    // tick. Only a genuine exit clears (see the oob path).
                     espTiny++;
                 }
                 continue;
@@ -788,6 +826,14 @@ CGPoint FFESPHipProject(FFGameReader *reader, FFVector3 w,
             float by0 = (float)h.y;
             BOOL intersects = !(bx0 > VW || bx0 + bw < 0 || by0 > VH || by0 + bh < 0);
             if (!intersects) {
+                // #279 — the feet can project off-screen (garbage worldPos)
+                // while the measured head is still inside the viewport:
+                // rebuild from the head. Only a genuine exit (head also
+                // outside) clears instantly — clean exit stays.
+                if (FFESPRebuildFromHead(reader, p, VW, VH, tUp0, _scratch, boxP)) {
+                    espGrace++;
+                    continue;
+                }
                 FFESPBoxLatchClear(p.address);
                 espOob++;
                 continue;
@@ -919,9 +965,10 @@ CGPoint FFESPHipProject(FFGameReader *reader, FFVector3 w,
         float eye3[3] = {0, 0, 0};
         [reader camEye:eye3];
         FFOLog([NSString stringWithFormat:
-            @"ESP blank: players=%lu vpStale=%d why=%d z=%.2f",
+            @"ESP blank: players=%lu vpStale=%d why=%d z=%.2f nf=%d tiny=%d oob=%d grace=%d",
             (unsigned long)players.count, [reader vpIsStale],
-            [reader projWhy], (double)[reader effectiveZoom]]);
+            [reader projWhy], (double)[reader effectiveZoom],
+            espNonFinite, espTiny, espOob, espGrace]);
     }
 
     // #126 perf: update_data duration + vm_read rate (1 line / 10 s)
