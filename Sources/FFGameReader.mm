@@ -6837,7 +6837,23 @@ static int ffBmChainUp(FFMemory *mem, uint64_t node, FFVector3 feet,
     // within 30 s blocks the serve and resets the structural proof —
     // a wrong serve remains worse than no serve.
     {
-        int algoProven = (sFkProofN >= 2);
+        // #280 — >= 1, NOT >= 2. The 11:43 session had exactly ONE entity
+        // with a REAL measured head (the local player itself — measured
+        // every tick through Player+0x710>+0x104; its own compose agreeing
+        // a99/m99 → P1) and the static-rig mannequin died on this line:
+        // its structural proof was COMPLETE (sN99, c0/c1 agreeing to
+        // 0.00 m, ad=0.00 = anchored at its own measured feet, dy=1.25 in
+        // band) yet the aim held "NO measured head" forever while the user
+        // scoped on that enemy at 3 m. The compose is the game's OWN
+        // chain-up algorithm anchored at THIS entity's own world transform
+        // and cross-checked by two independent head-node paths — requiring
+        // a SECOND proof entity was a luxury that 1v1/lobby play never has.
+        // The local player is measured in EVERY session, so >= 1 reads
+        // "the algorithm was verified against a real measured head on this
+        // device, this session" — and every per-entity gate still has to
+        // hold below (structN >= 3, crossOK <= 0.25 m, head band, ad
+        // anchor, contradiction block).
+        int algoProven = (sFkProofN >= 1);
         int contra = 0;
         if (hasM && mAge < 30.f) {
             for (int c = 0; c < 2; c++) {

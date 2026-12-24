@@ -1411,3 +1411,13 @@ Log xác nhận 278 hoạt động: snap ghim tâm (`res=0.0 snap=1`, kẻ chạ
 5. **Fire trong lobby/training: KHÔNG sửa được** — `fireDiag: UIBaseScene.Instance/static not ready (sfOff=-1)` chứng minh Instance thật sự NULL ở đó (trong trận thì đọc được, log 10:01 fb=1). Scope-engage (zoom ma trận) đã phủ mọi trường hợp ngắm; hip-fire trong lobby không thể kích hoạt aim — chấp nhận, không serve sai.
 
 Bất biến: không tọa độ bịa (ffLastHeadFor = giá trị đo per-entity), cột giữ nguyên, Tier B không vào tracker/cache, không velocity-lead (#250), engage chỉ khi bắn/scope, vòng ring không đổi, sai còn hơn không serve (torn (0,0) → hold write), FOV không đổi trong chơi, filter cảm ứng nguyên.
+
+## Build 280 (2026-12-24) — từ log 279 (11:43, phòng trống + 1 địch rig tĩnh)
+
+Log 279 xác nhận sửa 279 phần nào: fire đọc được trong trận (fb=1 cb=1), scope-engage chạy (a=1), camOK=1, không còn quay 140° (torn guard không kích hoạt oan). 2 lỗi hiện rõ trong log — đã sửa:
+
+1. **ESP vẽ hộp quanh CHÍNH MÌNH** — người chơi một mình trong phòng: `ESP boxes=1 players=1`, hộp duy nhất vẽ trên chính body người dùng (camera nằm trong body đó → tiny=1 liên tục). Danh sách `players` của reader chưa bao giờ lọc self — aim vẫn tự loại self từ trước (`self-rej`), ESP thì không. Sửa: vòng vẽ ESP bỏ qua `p.address == [reader localPlayer].address` (một chỗ — phủ cả hộp lẫn dot vì boxP dựng tại đây). Danh sách vẫn giữ entity local (pump đo đầu MÌNH qua nó + mắt aim đọc nó) — chỉ KHÔNG VẼ.
+
+2. **Aim chết trên địch rig tĩnh — lần này do cổng chứng minh thuật toán** — log: `boneFK e=0x1509DE000 hasMeas=0 … c0=(601.43,1.82,218.98)dy1.25 ad0.00 a0/m0 … P1 sN99` — compose đầu của enemy rig tĩnh HOÀN HẢO (sN99 = 99 tick riêng biệt, hai đường node c0/c1 khớp 0.00 m, ad=0.00 = neo đúng chân entity, dy=1.25 trong dải) nhưng Tier B đòi `algoProven = sFkProofN >= 2` — phiên này chỉ có 1 entity có đầu đo THẬT (chính người chơi local, đo mỗi tick qua +0x710>+0x104, compose của chính nó khớp a99/m99 → P1) → chặn → `aim(245): NO measured head … hold[none]=247` trong khi người dùng scope ngay enemy đó ở cự ly 3 m. Sửa: `>= 2` → `>= 1` — người chơi local LUÔN được đo trong mọi phiên nên ≥1 = "thuật toán đã được kiểm chứng bằng một đầu đo thật trên thiết bị, phiên này". Mọi cổng per-entity giữ nguyên (structN≥3, crossOK≤0.25 m, dải đầu, ad neo chân, khối mâu thuẫn). Tọa độ vẫn là compose từ dữ liệu xương thật của CHÍNH entity đó — đúng lệnh "chỉ ghép toán từ số liệu đo thật".
+
+Bất biến giữ nguyên: không tọa độ bịa, cột kiểm tra nguyên, Tier B không vào tracker/cache ngoài đường đã duyệt, không velocity-lead (#250), engage chỉ khi bắn/scope, cổng ring + hysteresis nguyên, FOV không đổi, filter cảm ứng nguyên.

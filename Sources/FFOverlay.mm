@@ -729,8 +729,20 @@ CGPoint FFESPHipProject(FFGameReader *reader, FFVector3 w,
     // config compat but ignored here (hard-off).
     if (cfg.espEnabled && players.count) {
         [reader refreshFrame:players];   // #98 positions/HP/death
+        // #280 — NEVER DRAW THE LOCAL PLAYER. The game's entity list
+        // carries OUR own avatar whenever it is alive in the world — the
+        // 11:43 log, alone in the room, printed "ESP boxes=1 players=1"
+        // with the single box drawn on the user's own body (camera inside
+        // that body → tiny=1). The aim has always rejected self
+        // (`self-rej`); the ESP never did. The list ITSELF keeps the local
+        // entity (the pump measures OUR head through it and the aim's eye
+        // reads it) — only the DRAW skips it, which covers both the box
+        // and the dot (boxP is built here).
+        FFPlayer *lpSelf280 = [reader localPlayer];
+        uint64_t selfAd280 = lpSelf280 ? lpSelf280.address : 0;
         for (FFPlayer *p in players) {
             if (p.isTeammate) { espMate++; continue; }
+            if (selfAd280 && p.address == selfAd280) continue;
             BOOL dead = !p.alive;
             if (dead) espDead++;
             // #156: scope-compensated projection — the box keeps the
