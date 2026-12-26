@@ -240,6 +240,11 @@
 - (void)sliderChanged:(UISlider *)slider {
     void(^onChange)(float) = objc_getAssociatedObject(slider, "onChange");
     if (onChange) onChange(slider.value);
+    // #288 — keep the numeric readout in sync while dragging.
+    UILabel *valLabel = objc_getAssociatedObject(slider, "valLabel");
+    NSNumber *wide = objc_getAssociatedObject(slider, "valWide");
+    if (valLabel)
+        valLabel.text = [NSString stringWithFormat:(wide && wide.boolValue) ? @"%.0f" : @"%.1f", slider.value];
 }
 
 - (void)saveConfig {

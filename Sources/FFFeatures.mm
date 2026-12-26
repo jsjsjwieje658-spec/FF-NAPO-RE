@@ -1,45 +1,109 @@
 #import "FFFeatures.h"
-#import "FFMemory.h"
+#import "FFCore.h"
 #import "FFManaged.h"
+#import "FFMemory.h"
 #import "FFOffsets.h"
 #include <math.h>
 #include <string.h>
+#include <stdlib.h>
 
 // ============================================================
-// FFFeatures — implementation
+// FFFeatures — implementation (#288 rebuild; see FFFeatures.h)
 // ============================================================
+// Root causes fixed here (measured in the pre-288 engine):
+//  1. Player.Speed re-multiplied every 100 ms tick (ratchet to cap).
+//  2. BuffWeaponReloadScale written 0.05 — a speed-scale written as a
+//     time-scale, i.e. reload ~20x SLOWER with "Fast Fire" on.
+//  3. Restore wrote old-match snapshot values into the NEW objects.
+//  4. Turning one toggle off restored nothing while another feature
+//     stayed on (groups were only restored when ALL were off).
+//  5. NoRecoil existed in the menu but no code ever read the config.
+//  6. attr/GMS resolution failures were silent (status never logged).
+// Fixes: snapshot-relative writes, per-group restore to the snapshot
+// objects, IL2CPP by-name field resolution with hardcoded fallback,
+// runtime Recoil/Scatter field discovery, and a status line that logs
+// orig->want for every scaled value.
+
+#define FF_MAX_RECOIL 4
+
+typedef struct {
+    uint32_t off;
+    char     name[48];
+    uint32_t raw;      // snapshot raw 4 bytes (float or int — restore is exact)
+    BOOL     valid;    // read sane (finite float in [0,1000] or small int)
+} FFRecoilField;
 
 typedef struct {
     BOOL     valid;
-    uint64_t obj;
-    float    runSpeedScale;
-    float    reloadScale;
-    float    playerSpeed;
-    uint8_t  shootNoReload;
-    uint8_t  reloadNoConsume;
-    uint8_t  infiniteHealer;
-    float    rescueRatio;
-    int32_t  trapRescueMs;
-} FFSnapshot;
+    uint64_t obj;      // PlayerAttributes*
+    uint64_t player;   // Player* (for Player.Speed)
+    float    runScale;    BOOL runOK;
+    float    reloadScale; BOOL reloadOK;
+    float    playerSpeed; BOOL speedOK;
+    uint8_t  shootNoReload, reloadNoConsume, infiniteHealer;
+    BOOL     boolsOK;
+    FFRecoilField recoil[FF_MAX_RECOIL];
+    int      recoilCount;
+} FFAttrSnap;
 
-static FFSnapshot sSnap;
-static char sStatus[224] = "features: idle";
-static uint64_t sLastPlayer = 0;
+typedef struct {
+    BOOL     valid;
+    uint64_t gms;
+    float    ratio;   BOOL ratioOK;
+    int32_t  trapMs;  BOOL trapOK;
+} FFReviveSnap;
+
+static FFAttrSnap  sAttr;
+static FFReviveSnap sRev;
+static int sAppliedAttr = 0;       // group mask currently written into sAttr.obj
+static BOOL sAppliedRevive = NO;
+enum { G_SPEED = 1, G_FIRE = 2, G_MED = 4, G_NR = 8 };
+
+static char sStatus[512] = "feat288: idle";
+static char sDiag[512] = "feat288 diag: unresolved (IL2CPP class lookup pending)";
 static CFAbsoluteTime sLastTick = 0;
 
-static BOOL fff_ptr(uint64_t p) { return (p > 0x100000000ULL && p < 0x800000000ULL); }
+// ---- runtime-resolved field offsets (hardcoded fallback from FFOffsets.h)
+static uint32_t sOffRun     = OFF_ATTR_RUNSPEED_SCALE;
+static uint32_t sOffReload  = OFF_ATTR_WEAPON_RELOAD_SCALE;
+static uint32_t sOffShoot   = OFF_ATTR_SHOOT_NORELOAD;
+static uint32_t sOffConsume = OFF_ATTR_RELOAD_NO_CONSUME;
+static uint32_t sOffHeal    = OFF_ATTR_INFINITE_HEALER;
+static uint32_t sOffRatio   = OFF_GMSEC_RESCUE_RATIO;
+static uint32_t sOffTrap    = OFF_GMSEC_TRAP_RESCUE_MS;
+static uint32_t sOffPlayerSpeed = OFF_PLAYER_SPEED;
+static BOOL sResolved = NO;
+static CFAbsoluteTime sResolveTry = 0;
+// recoil discovery: every Recoil/Scatter field (for the probe log) and
+// the *Scale subset actually driven to 0 by No Recoil.
+static char sNrList[256] = "unresolved";
+static struct { uint32_t off; char name[48]; } sNrTargets[FF_MAX_RECOIL];
+static int sNrTargetCount = 0;
 
-static BOOL fff_rdF(uint64_t a, float *v) {
-    return [[FFMemory shared] read:a to:v size:4];
+static BOOL fff_ptr(uint64_t p) { return (p > 0x100000000ULL && p < 0x800000000ULL); }
+static BOOL fff_saneF(float v, float lo, float hi) {
+    return (v == v) && (v > lo) && (v < hi) && isfinite(v);
 }
-static BOOL fff_wrF(uint64_t a, float v) {
-    return [[FFMemory shared] write:a from:&v size:4];
-}
-static BOOL fff_rdB(uint64_t a, uint8_t *v) {
-    return [[FFMemory shared] read:a to:v size:1];
-}
-static BOOL fff_wrB(uint64_t a, uint8_t v) {
-    return [[FFMemory shared] write:a from:&v size:1];
+
+static BOOL fff_rdF(uint64_t a, float *v) { return [[FFMemory shared] read:a to:v size:4]; }
+static BOOL fff_wrF(uint64_t a, float v)   { return [[FFMemory shared] write:a from:&v size:4]; }
+static BOOL fff_rdB(uint64_t a, uint8_t *v) { return [[FFMemory shared] read:a to:v size:1]; }
+static BOOL fff_wrB(uint64_t a, uint8_t v)  { return [[FFMemory shared] write:a from:&v size:1]; }
+static BOOL fff_rdRaw(uint64_t a, uint32_t *v) { return [[FFMemory shared] read:a to:v size:4]; }
+static BOOL fff_wrRaw(uint64_t a, uint32_t v)  { return [[FFMemory shared] write:a from:&v size:4]; }
+
+static BOOL fff_containsCI(const char *hay, const char *needle) {
+    if (!hay || !needle || !*needle) return NO;
+    size_t nl = strlen(needle);
+    for (const char *p = hay; *p; p++) {
+        size_t i = 0;
+        while (i < nl && p[i] &&
+               ((p[i] >= 'A' && p[i] <= 'Z') ? p[i] + 32 : p[i]) ==
+               ((needle[i] >= 'A' && needle[i] <= 'Z') ? needle[i] + 32 : needle[i]))
+            i++;
+        if (i == nl) return YES;
+    }
+    return NO;
 }
 
 static uint64_t fff_modeSetting(uint64_t matchGame) {
@@ -50,100 +114,264 @@ static uint64_t fff_modeSetting(uint64_t matchGame) {
     return fff_ptr(gms) ? gms : 0;
 }
 
-void FFFeaturesReset(void) {
-    memset(&sSnap, 0, sizeof(sSnap));
-    sLastPlayer = 0;
-    snprintf(sStatus, sizeof(sStatus), "features: reset");
+// ============================================================
+// #288 — resolve every field offset BY NAME (IL2CPP), fallback to
+// the hardcoded dump offsets. Runs once; retries every 2 s while the
+// class is unavailable (early lobby / IL2CPP not attached yet).
+// ============================================================
+static void fff_discoverRecoil(void *klass) {
+    sNrList[0] = '\0';
+    sNrTargetCount = 0;
+    if (!klass || !p_il2cpp_class_get_fields || !p_il2cpp_field_get_name ||
+        !p_il2cpp_field_get_offset) {
+        snprintf(sNrList, sizeof(sNrList), "unavailable (il2cpp field enum missing)");
+        return;
+    }
+    void *k = klass;
+    int guard = 0;
+    while (k && guard++ < 8) {
+        void *iter = NULL;
+        void *field;
+        while ((field = p_il2cpp_class_get_fields(k, &iter))) {
+            const char *name = p_il2cpp_field_get_name(field);
+            if (!name) continue;
+            if (!fff_containsCI(name, "Recoil") && !fff_containsCI(name, "Scatter"))
+                continue;
+            uint32_t off = p_il2cpp_field_get_offset(field);
+            // probe list: every match, name@offset
+            size_t used = strlen(sNrList);
+            if (used < sizeof(sNrList) - 64)
+                snprintf(sNrList + used, sizeof(sNrList) - used, "%s%s@0x%X",
+                         used ? " " : "", name, off);
+            // drive-to-zero targets: *Scale fields only (a bool/count
+            // field with Recoil in the name must never take a 4-byte
+            // float write over its neighbours).
+            if (fff_containsCI(name, "Scale") && sNrTargetCount < FF_MAX_RECOIL) {
+                sNrTargets[sNrTargetCount].off = off;
+                snprintf(sNrTargets[sNrTargetCount].name,
+                         sizeof(sNrTargets[sNrTargetCount].name), "%s", name);
+                sNrTargetCount++;
+            }
+        }
+        k = p_il2cpp_class_get_parent ? p_il2cpp_class_get_parent(k) : NULL;
+    }
+    if (!sNrList[0]) snprintf(sNrList, sizeof(sNrList), "NONE");
 }
 
-// Push the configured values into the live attribute block.
-static void fff_apply(uint64_t player, uint64_t attr, uint64_t gms,
-                      const FFFeaturesCfg *cfg) {
-    int bits = 0;
+static void fff_resolveFields(void) {
+    if (sResolved) return;
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    if (now - sResolveTry < 2.0) return;   // class-walk is not free; retry at 0.5 Hz
+    sResolveTry = now;
+    FFIl2CppInit();
+    void *attrKlass = FFClassByName("PlayerAttributes");
+    if (!attrKlass) return;                // retry next window
 
-    // ---- SPEED -------------------------------------------------------
-    if (cfg->speedX2 && attr) {
-        float mult = (cfg->speedMult > 0.5f && cfg->speedMult < 6.0f) ? cfg->speedMult : 2.0f;
-        // RunSpeedUpScale is the game's own run-speed multiplier: writing
-        // it (instead of the cached Player.Speed the movement code
-        // recomputes) is what actually survives a mode switch.
-        if (fff_wrF(attr + OFF_ATTR_RUNSPEED_SCALE, mult)) bits |= 1;
-        if (player) {
-            float base = 0.f;
-            if (fff_rdF(player + OFF_PLAYER_SPEED, &base) && base > 0.5f && base < 40.f) {
-                // keep it inside the accepted band so the anti-cheat's
-                // server-side speed check is not handed an absurd value
-                float want = base * mult;
-                if (want > 30.f) want = 30.f;
-                if (fff_wrF(player + OFF_PLAYER_SPEED, want)) bits |= 2;
+    BOOL srcRun = NO, srcRel = NO, srcShoot = NO, srcHeal = NO, srcSpd = NO;
+    uint32_t o;
+    if ((o = FFGetFieldOffset(attrKlass, "RunSpeedUpScale")) != 0) { sOffRun = o; srcRun = YES; }
+    if ((o = FFGetFieldOffset(attrKlass, "BuffWeaponReloadScale")) != 0) { sOffReload = o; srcRel = YES; }
+    if ((o = FFGetFieldOffset(attrKlass, "ShootNoReload")) != 0) { sOffShoot = o; srcShoot = YES; }
+    if ((o = FFGetFieldOffset(attrKlass, "ReloadNoConsumeAmmoclip")) != 0) { sOffConsume = o; }
+    if ((o = FFGetFieldOffset(attrKlass, "Eighth_GP_InfiniteHealer")) != 0) { sOffHeal = o; srcHeal = YES; }
+    void *playerKlass = FFClassByName("Player");
+    if (playerKlass && (o = FFGetFieldOffset(playerKlass, "Speed")) != 0) {
+        sOffPlayerSpeed = o; srcSpd = YES;
+    }
+    BOOL srcRatio = NO, srcTrap = NO;
+    void *gmsKlass = FFClassByName("GameModeSetting");
+    if (gmsKlass) {
+        if ((o = FFGetFieldOffset(gmsKlass, "RescueAssistTimeRatio")) != 0) { sOffRatio = o; srcRatio = YES; }
+        if ((o = FFGetFieldOffset(gmsKlass, "TrapRescureTimeMS")) != 0) { sOffTrap = o; srcTrap = YES; }
+    }
+
+    fff_discoverRecoil(attrKlass);
+    snprintf(sDiag, sizeof(sDiag),
+             "feat288 diag: run=0x%X(%s) reload=0x%X(%s) shootNR=0x%X(%s) "
+             "consume=0x%X heal=0x%X(%s) playerSpeed=0x%X(%s) "
+             "ratio=0x%X(%s) trapMS=0x%X(%s) | recoilFields=[%s] recoilTargets=%d",
+             sOffRun, srcRun ? "name" : "hard", sOffReload, srcRel ? "name" : "hard",
+             sOffShoot, srcShoot ? "name" : "hard", sOffConsume, sOffHeal,
+             srcHeal ? "name" : "hard", sOffPlayerSpeed, srcSpd ? "name" : "hard",
+             sOffRatio, srcRatio ? "name" : "hard", sOffTrap, srcTrap ? "name" : "hard",
+             sNrList, sNrTargetCount);
+    sResolved = YES;
+}
+
+// ============================================================
+// SNAPSHOTS — taken once per object set, BEFORE any write touches
+// it; restores always address the snapshot's own objects.
+// ============================================================
+static void fff_snapshotAttr(uint64_t attr, uint64_t player) {
+    memset(&sAttr, 0, sizeof(sAttr));
+    sAttr.obj = attr;
+    sAttr.player = player;
+    sAttr.valid = YES;
+    float v;
+    if (fff_rdF(attr + sOffRun, &v) && fff_saneF(v, 0.001f, 1000.f)) {
+        sAttr.runScale = v; sAttr.runOK = YES;
+    }
+    if (fff_rdF(attr + sOffReload, &v) && fff_saneF(v, 0.001f, 1000.f)) {
+        sAttr.reloadScale = v; sAttr.reloadOK = YES;
+    }
+    if (player && fff_rdF(player + sOffPlayerSpeed, &v) && fff_saneF(v, 0.5f, 40.f)) {
+        sAttr.playerSpeed = v; sAttr.speedOK = YES;
+    }
+    sAttr.boolsOK = fff_rdB(attr + sOffShoot, &sAttr.shootNoReload) &&
+                    fff_rdB(attr + sOffConsume, &sAttr.reloadNoConsume) &&
+                    fff_rdB(attr + sOffHeal, &sAttr.infiniteHealer);
+    sAttr.recoilCount = sNrTargetCount;
+    for (int i = 0; i < sNrTargetCount; i++) {
+        sAttr.recoil[i].off = sNrTargets[i].off;
+        snprintf(sAttr.recoil[i].name, sizeof(sAttr.recoil[i].name), "%s", sNrTargets[i].name);
+        uint32_t raw = 0;
+        if (fff_rdRaw(attr + sNrTargets[i].off, &raw)) {
+            float fv;
+            memcpy(&fv, &raw, 4);
+            // sane as float scale OR as small int — either way the raw
+            // bytes are what restore writes back.
+            if ((fv == fv && isfinite(fv) && fv >= 0.f && fv <= 1000.f) || raw <= 100000u) {
+                sAttr.recoil[i].raw = raw;
+                sAttr.recoil[i].valid = YES;
             }
         }
     }
-
-    // ---- FAST FIRE ---------------------------------------------------
-    if (cfg->fastFire && attr) {
-        if (fff_wrB(attr + OFF_ATTR_SHOOT_NORELOAD, 1))       bits |= 4;
-        if (fff_wrB(attr + OFF_ATTR_RELOAD_NO_CONSUME, 1))    bits |= 8;
-        if (fff_wrF(attr + OFF_ATTR_WEAPON_RELOAD_SCALE, 0.05f)) bits |= 16;
-    }
-
-    // ---- FAST MEDKIT -------------------------------------------------
-    if (cfg->fastMedkit && attr) {
-        if (fff_wrB(attr + OFF_ATTR_INFINITE_HEALER, 1)) bits |= 32;
-    }
-
-    // ---- FAST REVIVE -------------------------------------------------
-    // RescueAssistTimeRatio multiplies the time a rescue assist needs;
-    // TrapRescureTimeMS is the trap-rescue hold in ms. Both are
-    // GameModeSetting tunables (the same object the match reads), so the
-    // change applies to the next rescue without touching the player.
-    if (cfg->fastRevive && gms) {
-        if (fff_wrF(gms + OFF_GMSEC_RESCUE_RATIO, 1.0f)) bits |= 64;
-        int32_t zero = 0;
-        if ([[FFMemory shared] write:gms + OFF_GMSEC_TRAP_RESCUE_MS from:&zero size:4])
-            bits |= 128;
-    }
-
-    snprintf(sStatus, sizeof(sStatus),
-             "features: speed=%d ff=%d med=%d rev=%d bits=0x%X attr=0x%llX gms=0x%llX",
-             cfg->speedX2 && (bits & 3) ? 1 : 0,
-             cfg->fastFire && (bits & 28) ? 1 : 0,
-             cfg->fastMedkit && (bits & 32) ? 1 : 0,
-             cfg->fastRevive && (bits & 192) ? 1 : 0,
-             bits, (unsigned long long)attr, (unsigned long long)gms);
 }
 
-// Put every snapshot value back (toggle off / match change).
-static void fff_restore(uint64_t attr, uint64_t gms) {
-    if (!sSnap.valid) return;
-    if (fff_ptr(sSnap.obj) && attr) {
-        if (sSnap.runSpeedScale > 0.f)
-            fff_wrF(attr + OFF_ATTR_RUNSPEED_SCALE, sSnap.runSpeedScale);
-        if (sSnap.reloadScale > 0.f)
-            fff_wrF(attr + OFF_ATTR_WEAPON_RELOAD_SCALE, sSnap.reloadScale);
-        fff_wrB(attr + OFF_ATTR_SHOOT_NORELOAD, sSnap.shootNoReload);
-        fff_wrB(attr + OFF_ATTR_RELOAD_NO_CONSUME, sSnap.reloadNoConsume);
-        fff_wrB(attr + OFF_ATTR_INFINITE_HEALER, sSnap.infiniteHealer);
+static void fff_snapshotRevive(uint64_t gms) {
+    memset(&sRev, 0, sizeof(sRev));
+    sRev.gms = gms;
+    sRev.valid = YES;
+    float v;
+    if (fff_rdF(gms + sOffRatio, &v) && fff_saneF(v, 0.01f, 10.f)) {
+        sRev.ratio = v; sRev.ratioOK = YES;
     }
-    if (fff_ptr(sLastPlayer) && sSnap.playerSpeed > 0.f)
-        fff_wrF(sLastPlayer + OFF_PLAYER_SPEED, sSnap.playerSpeed);
-    if (fff_ptr(gms)) {
-        if (sSnap.rescueRatio > 0.f)
-            fff_wrF(gms + OFF_GMSEC_RESCUE_RATIO, sSnap.rescueRatio);
-        if (sSnap.trapRescueMs > 0)
-            [[FFMemory shared] write:gms + OFF_GMSEC_TRAP_RESCUE_MS
-                                from:&sSnap.trapRescueMs size:4];
+    int32_t ms = 0;
+    if ([[FFMemory shared] read:gms + sOffTrap to:&ms size:4] && ms > 0 && ms < 3600000) {
+        sRev.trapMs = ms; sRev.trapOK = YES;
     }
-    sSnap.valid = NO;
+}
+
+// ---- per-group restores (to the SNAPSHOT objects, never the live ones)
+static void fff_restoreSpeed(void) {
+    if (sAttr.runOK)     fff_wrF(sAttr.obj + sOffRun, sAttr.runScale);
+    if (sAttr.speedOK)   fff_wrF(sAttr.player + sOffPlayerSpeed, sAttr.playerSpeed);
+}
+static void fff_restoreFire(void) {
+    if (sAttr.boolsOK) {
+        fff_wrB(sAttr.obj + sOffShoot, sAttr.shootNoReload);
+        fff_wrB(sAttr.obj + sOffConsume, sAttr.reloadNoConsume);
+    }
+    if (sAttr.reloadOK)  fff_wrF(sAttr.obj + sOffReload, sAttr.reloadScale);
+}
+static void fff_restoreMed(void) {
+    if (sAttr.boolsOK)   fff_wrB(sAttr.obj + sOffHeal, sAttr.infiniteHealer);
+}
+static void fff_restoreRecoil(void) {
+    for (int i = 0; i < sAttr.recoilCount; i++)
+        if (sAttr.recoil[i].valid)
+            fff_wrRaw(sAttr.obj + sAttr.recoil[i].off, sAttr.recoil[i].raw);
+}
+static void fff_restoreRevive(void) {
+    if (!sRev.valid) return;
+    if (sRev.ratioOK) fff_wrF(sRev.gms + sOffRatio, sRev.ratio);
+    if (sRev.trapOK)  [[FFMemory shared] write:sRev.gms + sOffTrap from:&sRev.trapMs size:4];
+}
+
+// ---- desired values (single source of truth for apply + status log)
+static float fff_wantReload(void) {
+    if (!sAttr.reloadOK) return 0.f;
+    float want = sAttr.reloadScale * 10.f;      // speed-scale: ×10 reload speed
+    if (want > 20.f) want = 20.f;
+    if (want < sAttr.reloadScale) want = sAttr.reloadScale;
+    return want;
+}
+static float fff_wantRatio(void) {
+    if (!sRev.ratioOK) return 0.f;
+    float want = sRev.ratio * 0.25f;            // time-ratio: quarter time
+    if (want < 0.05f) want = 0.05f;
+    if (want > sRev.ratio) want = sRev.ratio;   // never slower than stock
+    return want;
+}
+static int32_t fff_wantTrap(void) {
+    if (!sRev.trapOK) return 0;
+    int32_t want = sRev.trapMs / 10;            // 10x faster, floor 10 ms (never 0)
+    if (want < 10) want = 10;
+    if (want > sRev.trapMs) want = sRev.trapMs;
+    return want;
+}
+
+// ---- per-group applies; return write-success bits for the status line
+static int fff_applySpeed(float mult) {
+    int bits = 0;
+    if (fff_wrF(sAttr.obj + sOffRun, mult)) bits |= 1;
+    if (sAttr.speedOK) {
+        // #288: multiply the SNAPSHOT base — the live Player.Speed is
+        // already patched by the previous tick (the old ratchet bug).
+        float want = sAttr.playerSpeed * mult;
+        if (want > 30.f) want = 30.f;
+        if (fff_wrF(sAttr.player + sOffPlayerSpeed, want)) bits |= 2;
+    }
+    return bits;
+}
+static int fff_applyFire(void) {
+    int bits = 0;
+    if (fff_wrB(sAttr.obj + sOffShoot, 1))   bits |= 4;
+    if (fff_wrB(sAttr.obj + sOffConsume, 1)) bits |= 8;
+    if (sAttr.reloadOK && fff_wrF(sAttr.obj + sOffReload, fff_wantReload())) bits |= 16;
+    return bits;
+}
+static int fff_applyMed(void) {
+    return fff_wrB(sAttr.obj + sOffHeal, 1) ? 32 : 0;
+}
+static int fff_applyRecoil(void) {
+    int bits = 0;
+    for (int i = 0; i < sAttr.recoilCount; i++)
+        if (sAttr.recoil[i].valid && fff_wrRaw(sAttr.obj + sAttr.recoil[i].off, 0))
+            bits |= 256;
+    return bits;
+}
+static int fff_applyRevive(void) {
+    int bits = 0;
+    if (sRev.ratioOK && fff_wrF(sRev.gms + sOffRatio, fff_wantRatio())) bits |= 64;
+    if (sRev.trapOK) {
+        int32_t want = fff_wantTrap();
+        if ([[FFMemory shared] write:sRev.gms + sOffTrap from:&want size:4]) bits |= 128;
+    }
+    return bits;
+}
+
+void FFFeaturesReset(void) {
+    // Match ended: the snapshotted objects are dying with the match,
+    // so restore is pointless (and unsafe). Drop and re-snapshot the
+    // next match's objects. The resolved field-offset cache is
+    // class-level and survives.
+    memset(&sAttr, 0, sizeof(sAttr));
+    memset(&sRev, 0, sizeof(sRev));
+    sAppliedAttr = 0;
+    sAppliedRevive = NO;
+    sLastTick = 0;
+    snprintf(sStatus, sizeof(sStatus), "feat288: reset (match change)");
+}
+
+void FFFeaturesRestoreAll(void) {
+    if (sAttr.valid) fff_restoreSpeed(), fff_restoreFire(),
+                    fff_restoreMed(), fff_restoreRecoil();
+    if (sRev.valid) fff_restoreRevive();
+    sAppliedAttr = 0;
+    sAppliedRevive = NO;
+    sAttr.valid = NO;
+    sRev.valid = NO;
 }
 
 void FFFeaturesTick(uint64_t localPlayer, uint64_t matchGame,
                     const FFFeaturesCfg *cfg) {
     if (!cfg) return;
     CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
-    // 10 Hz is plenty: these are config values, not per-frame state.
-    if (now - sLastTick < 0.10) return;
+    if (now - sLastTick < 0.10) return;    // 10 Hz: config values, not per-frame state
     sLastTick = now;
+
+    fff_resolveFields();
 
     uint64_t attr = 0;
     if (localPlayer)
@@ -151,41 +379,68 @@ void FFFeaturesTick(uint64_t localPlayer, uint64_t matchGame,
     if (!fff_ptr(attr)) attr = 0;
     uint64_t gms = fff_modeSetting(matchGame);
 
-    BOOL any = cfg->speedX2 || cfg->fastFire || cfg->fastMedkit || cfg->fastRevive;
+    BOOL wantAttr = cfg->speedX2 || cfg->fastFire || cfg->fastMedkit || cfg->noRecoil;
 
-    // first enable (or the player object changed → new match/round):
-    // snapshot the values we are about to overwrite.
-    if (any && (!sSnap.valid || sSnap.obj != attr)) {
-        // a previous object still carries our patch → restore it first
-        if (sSnap.valid) fff_restore(attr, gms);
-        memset(&sSnap, 0, sizeof(sSnap));
-        sSnap.obj = attr;
-        sSnap.valid = YES;
-        if (attr) {
-            fff_rdF(attr + OFF_ATTR_RUNSPEED_SCALE, &sSnap.runSpeedScale);
-            fff_rdF(attr + OFF_ATTR_WEAPON_RELOAD_SCALE, &sSnap.reloadScale);
-            fff_rdB(attr + OFF_ATTR_SHOOT_NORELOAD, &sSnap.shootNoReload);
-            fff_rdB(attr + OFF_ATTR_RELOAD_NO_CONSUME, &sSnap.reloadNoConsume);
-            fff_rdB(attr + OFF_ATTR_INFINITE_HEALER, &sSnap.infiniteHealer);
-        }
-        if (localPlayer) fff_rdF(localPlayer + OFF_PLAYER_SPEED, &sSnap.playerSpeed);
-        if (gms) {
-            fff_rdF(gms + OFF_GMSEC_RESCUE_RATIO, &sSnap.rescueRatio);
-            [[FFMemory shared] read:gms + OFF_GMSEC_TRAP_RESCUE_MS
-                                to:&sSnap.trapRescueMs size:4];
-        }
-        sLastPlayer = localPlayer;
+    // ---- object change: restore the OLD objects from their own
+    // snapshots first (never write old values into new objects), then
+    // drop the snapshot so the new objects get snapshotted fresh.
+    if (sAttr.valid && (!attr || attr != sAttr.obj || localPlayer != sAttr.player)) {
+        fff_restoreSpeed(); fff_restoreFire(); fff_restoreMed(); fff_restoreRecoil();
+        memset(&sAttr, 0, sizeof(sAttr));
+        sAppliedAttr = 0;
+    }
+    if (sRev.valid && (!gms || gms != sRev.gms)) {
+        fff_restoreRevive();
+        memset(&sRev, 0, sizeof(sRev));
+        sAppliedRevive = NO;
     }
 
-    if (!any) {
-        fff_restore(attr, gms);
-        snprintf(sStatus, sizeof(sStatus), "features: all off (restored)");
-        return;
-    }
+    if (wantAttr && attr && !sAttr.valid) fff_snapshotAttr(attr, localPlayer);
+    if (cfg->fastRevive && gms && !sRev.valid) fff_snapshotRevive(gms);
 
-    fff_apply(localPlayer, attr, gms, cfg);
+    // ---- per-group off-transitions restore immediately (one toggle
+    // off must not leave its patch alive behind another feature).
+    if ((sAppliedAttr & G_SPEED) && !cfg->speedX2) { fff_restoreSpeed();  sAppliedAttr &= ~G_SPEED; }
+    if ((sAppliedAttr & G_FIRE) && !cfg->fastFire)  { fff_restoreFire();   sAppliedAttr &= ~G_FIRE; }
+    if ((sAppliedAttr & G_MED) && !cfg->fastMedkit) { fff_restoreMed();    sAppliedAttr &= ~G_MED; }
+    if ((sAppliedAttr & G_NR) && !cfg->noRecoil)    { fff_restoreRecoil(); sAppliedAttr &= ~G_NR; }
+    if (sAppliedRevive && !cfg->fastRevive)         { fff_restoreRevive(); sAppliedRevive = NO; }
+
+    // ---- applies
+    float mult = cfg->speedMult;
+    if (!(mult >= 1.0f && mult <= 4.0f)) mult = 2.0f;
+    int bits = 0;
+    if (cfg->speedX2 && sAttr.valid)    { bits |= fff_applySpeed(mult); sAppliedAttr |= G_SPEED; }
+    if (cfg->fastFire && sAttr.valid)   { bits |= fff_applyFire();      sAppliedAttr |= G_FIRE; }
+    if (cfg->fastMedkit && sAttr.valid) { bits |= fff_applyMed();       sAppliedAttr |= G_MED; }
+    if (cfg->noRecoil && sAttr.valid)   { bits |= fff_applyRecoil();    sAppliedAttr |= G_NR; }
+    if (cfg->fastRevive && sRev.valid)  { bits |= fff_applyRevive();    sAppliedRevive = YES; }
+
+    // ---- status (orig->want proves the semantics on the device log)
+    const char *nrName = sNrTargetCount ? sNrTargets[0].name : "NONE";
+    snprintf(sStatus, sizeof(sStatus),
+             "feat288 spd=%d fire=%d med=%d rev=%d nr=%d bits=0x%X "
+             "attr=0x%llX gms=0x%llX | runOrig=%.2f relOrig=%.2f->%.1f "
+             "spdOrig=%.1f ratioOrig=%.2f->%.2f trapOrig=%d->%d recoil=%s",
+             cfg->speedX2 && sAttr.valid ? 1 : 0,
+             cfg->fastFire && sAttr.valid ? 1 : 0,
+             cfg->fastMedkit && sAttr.valid ? 1 : 0,
+             cfg->fastRevive && sRev.valid ? 1 : 0,
+             cfg->noRecoil && sAttr.valid ? 1 : 0,
+             bits,
+             (unsigned long long)attr, (unsigned long long)gms,
+             sAttr.runOK ? sAttr.runScale : -1.f,
+             sAttr.reloadOK ? sAttr.reloadScale : -1.f, fff_wantReload(),
+             sAttr.speedOK ? sAttr.playerSpeed : -1.f,
+             sRev.ratioOK ? sRev.ratio : -1.f, fff_wantRatio(),
+             sRev.trapOK ? sRev.trapMs : -1, fff_wantTrap(),
+             nrName);
 }
 
 NSString *FFFeaturesStatus(void) {
     return [NSString stringWithUTF8String:sStatus];
+}
+
+NSString *FFFeaturesRecoilProbe(void) {
+    return [NSString stringWithUTF8String:sDiag];
 }

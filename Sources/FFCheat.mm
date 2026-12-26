@@ -198,6 +198,7 @@ static CFAbsoluteTime sAimCandAt287 = 0;
         FFPlayer *lpS = [[FFGameReader shared] localPlayer];
         if (lpS) FFAimCoreAssistOn([FFGame shared].matchInstance, lpS.address);
     }
+    FFFeaturesRestoreAll();   // #288 — every misc original back before teardown
     [[FFOverlay shared] hide];
     NSLog(@"[FFCheat] Stopped");
 }
@@ -227,10 +228,16 @@ static CFAbsoluteTime sAimCandAt287 = 0;
         // the live PlayerAttributes + GameModeSetting of THIS match.
         // Runs on the ESP tick (10 Hz internally) because these are
         // config values, not per-frame state.
+        // #288 — misc diagnostics state (status logging below)
+        static BOOL sFeatWasAny = NO;
+        static BOOL sFeatProbeLogged = NO;
+        static CFAbsoluteTime sFeatLogAt = 0;
         uint64_t matchNow = [FFGame shared].matchInstance;
         static uint64_t sMatchSeen = 0;
         if (matchNow != sMatchSeen) {
             sMatchSeen = matchNow;
+            sFeatWasAny = NO;
+            sFeatProbeLogged = NO;
             FFFeaturesReset();
             FFAimCoreBeginMatch();
             FFBoneInvalidateAll();
@@ -243,8 +250,34 @@ static CFAbsoluteTime sAimCandAt287 = 0;
             fc.fastFire    = cfg.fastFire;
             fc.fastMedkit  = cfg.fastMedkit;
             fc.fastRevive  = cfg.fastRevive;
+            fc.noRecoil    = cfg.noRecoil;          // #288 (was never read — dead toggle)
             FFPlayer *lpF = [[FFGameReader shared] localPlayer];
             FFFeaturesTick(lpF.address, matchNow, &fc);
+
+            // #288 — misc diagnostics into the log panel. Before this
+            // the engine status was never logged anywhere, so a dead
+            // offset (attr=0) looked exactly like a working feature.
+            // The status line carries orig->want values per feature;
+            // the probe line carries the resolved field offsets and
+            // the runtime-discovered Recoil/Scatter field list.
+            {
+                BOOL anyFeat = fc.speedX2 || fc.fastFire || fc.fastMedkit ||
+                               fc.fastRevive || fc.noRecoil;
+                CFAbsoluteTime nowF = CFAbsoluteTimeGetCurrent();
+                void (^hFeat)(NSString *) = [[FFGameReader shared] logHandler];
+                if (hFeat && anyFeat &&
+                    (!sFeatWasAny || nowF - sFeatLogAt > 5.0)) {
+                    sFeatLogAt = nowF;
+                    hFeat(FFFeaturesStatus());
+                    if (!sFeatProbeLogged) {
+                        hFeat(FFFeaturesRecoilProbe());
+                        sFeatProbeLogged = YES;
+                    }
+                }
+                if (hFeat && !anyFeat && sFeatWasAny)
+                    hFeat(@"feat288: all misc features off — snapshot originals restored");
+                sFeatWasAny = anyFeat;
+            }
 
             // ============================================================
             // #220 — ASSIST WATCHDOG (runs even when aimTick is gated:

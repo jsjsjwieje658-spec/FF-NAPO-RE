@@ -1779,3 +1779,67 @@ Fixes (Sources/FFCheat.mm + Sources/FFOverlay.mm):
 Expected in the next log: aimView moved≈still with viewErr converging in
 1–2 samples, no assist AllOn/AllOff flip during fights ("assist held yielded"),
 err dropping fast on target switches, ESP never blanking on scope flips.
+
+## Build 288 (Misc overhaul — fast fire / fast revive / speed run / no recoil, on the 287 base)
+
+User order: "xoá hết khôi phục mã nguồn về commit của run 51582365372, từ đó fix
+lỗi vẽ ESP dật dật như đã làm, fix lại aim nhanh hơn mượt hơn tiệm cận chuyển
+động thật và thêm fast fire fast revive speed run các chức năng trong mục
+misc". Verified on GitHub: run 51582365372 IS build 287 (head_sha 400561d8… =
+current HEAD), so the ESP/aim fixes of 286/287 are already the base — nothing
+existed after it to roll back (tree was clean at 400561d; confirmed with the
+user: keep287 + fix ALL existing Misc + balanced values). ESP/aim code is
+untouched in this build; the work is the MISC engine, which had never been
+fixed since its 2026-12-19 port.
+
+Root causes found by auditing FFFeatures (all silent in the field — the
+engine status was never logged anywhere):
+1. SPEED RATCHET — Player.Speed was re-read every 100 ms tick and multiplied
+   again (base × mult × mult …) until it hit the 30 cap; the slider was
+   meaningless after ~1 s. Fix: multiply the SNAPSHOT base only.
+2. RELOAD SCALE REVERSED — BuffWeaponReloadScale was written 0.05. Every
+   *Scale field in PlayerAttributes multiplies the stat it names
+   (RunSpeedUpScale, BuffWeaponMoveSpeedScale) and FFEX's working build wrote
+   3.0/5.0 to speed these timers up: it is a reload-SPEED scale, so 0.05 made
+   reloading ~20x SLOWER with "Fast Fire" on. Fix: snapshot-relative ×10,
+   clamped ≤20, skipped entirely when the snapshot read is not sane; the
+   status line logs orig->want so the device log proves the direction.
+3. RESTORE TO THE WRONG OBJECT — on a player/match change, old snapshot
+   values were written into the NEW attribute block (the new object kept
+   getting the old object's originals, the old object kept the patch). Fix:
+   restore always addresses the snapshot's own objects, and an object change
+   restores the old set before the new set is snapshotted.
+4. GROUP RESTORE MISSING — patches were only restored when ALL toggles went
+   off; turning Speed off while Fast Fire stayed on left the speed patch
+   alive forever. Fix: per-group restore on each group's own off-transition
+   (speed/fire/medkit/revive/recoil tracked independently).
+5. NO RECOIL WAS A DEAD TOGGLE — cfg.noRecoil existed in the menu since the
+   port but no code ever read it. Fix: runtime discovery — enumerate
+   PlayerAttributes fields with Recoil/Scatter in the name (via the existing
+   IL2CPP field-enum pointers), drive every *Scale match to 0 with exact
+   raw-byte snapshot/restore, and log every discovered field. No guessed
+   offset: if the class has no such field, the log says NONE honestly.
+6. MENU TOGGLE BUG — toggleClicked treated an untouched state entry as OFF,
+   so a toggle saved ON (loaded from NSUserDefaults) showed ON but its first
+   tap set it ON again ("bấm không ăn"). Fix: seed from the live config
+   getter on first tap. Sliders also gained a live numeric readout (Speed
+   Run x 1.0–4.0 previously showed no value).
+
+Offsets are now resolved BY NAME at runtime (FFClassByName +
+FFGetFieldOffset for PlayerAttributes/GameModeSetting/Player fields),
+falling back to the hardcoded v1.135.2 dump offsets only when name
+resolution fails — the diag log line shows name/hard per field, so offset
+drift after a game update becomes visible instead of silent. Balanced
+values (user choice): speed slider 1–4 default 2.0 (Player.Speed ≤30);
+fast fire = ShootNoReload + ReloadNoConsumeAmmoclip + reload orig×10;
+fast revive = RescueAssistTimeRatio orig×0.25 (floor 0.05) +
+TrapRescureTimeMS orig/10 (floor 10 ms) — strongly reduced, never 0, and
+never written blind (a zero/garbage snapshot read skips the write).
+
+Diagnostics (new, throttled 5 s while any Misc feature is on, plus a
+once-per-match probe line): "feat288 spd=… fire=… rev=… nr=… bits=0x… |
+runOrig=… relOrig=…->… spdOrig=… ratioOrig=…->… trapOrig=…->… recoil=…" and
+"feat288 diag: run=0x…(name|hard) reload=… | recoilFields=[…] recoilTargets=n".
+Expected on device: bits confirm the writes (spd bits 0x3, fire 0x1C, med
+0x20, rev 0xC0, nr 0x100); attr/gms non-zero; recoil field names listed from
+the real class. FFFeaturesRestoreAll also runs on cheat stop now.
