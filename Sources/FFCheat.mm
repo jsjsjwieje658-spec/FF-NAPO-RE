@@ -276,7 +276,7 @@ static CFAbsoluteTime sAimCandAt287 = 0;
                     }
                 }
                 if (hFeat && !anyFeat && sFeatWasAny)
-                    hFeat(@"feat289: all misc features off — snapshot originals restored");
+                    hFeat(@"feat290: all misc features off — snapshot originals restored");
                 sFeatWasAny = anyFeat;
             }
 
@@ -2804,7 +2804,8 @@ static FFMeasSlot *sMeasFind(uint64_t ent) {
         // accurate; it is now used exactly as read. sFocK + the aimFoc
         // log line are REMOVED ("xoá bỏ code logic thừa").
         float focalUseX = focalX, focalUseY = focalY;
-        BOOL snapFlag278 = NO, dampFlag278 = NO, pinSkip281 = NO;   // #278/#281 telemetry
+        BOOL snapFlag278 = NO, dampFlag278 = NO, pinSkip281 = NO;
+        BOOL sampleMoved290 = NO;   // #290 — assigned by the stream-tracking block in the deep steer   // #278/#281 telemetry
         BOOL tgtMoving287 = NO;   // #287 — target's own measured speed decides pin vs glide
         if (haveScreen && haveFocal) {
             // ============================================================
@@ -2917,7 +2918,36 @@ static FFMeasSlot *sMeasFind(uint64_t ent) {
                                     sTrkVel[2] * sTrkVel[2]);
                 if (ts287 > tgtSpd287) tgtSpd287 = ts287;
             }
-            tgtMoving287 = (tgtSpd287 > 0.30f);
+            // #290 — STREAM-RATE TRACKING (user: "tốc độ move tâm vô head pos bằng
+            // tốc độ mã nguồn đọc pos head"): the EMA-velocity gate misses
+            // slow-but-real motion (deadbanded bone vel / lagging feet EMA),
+            // so the #281 pin froze the crosshair inside the snap zone while
+            // fresh samples kept arriving — lag, then a jump at the 1.5x
+            // exit. Instead: a THIS-tick freshly measured head (any rung
+            // except held/none) that MOVED from the last commanded sample
+            // IS moving now — glide this tick regardless of the EMA.
+            // Baseline re-anchors on move / body change / 0.1 s so slow
+            // motion accumulates past the 1 cm noise floor quickly.
+            BOOL headFresh290 = (sTrkSrc != 0 && sTrkSrc != 8);
+            static FFVector3 sLastSamp290 = {0.f, 0.f, 0.f};
+            static uint64_t sLastSampAddr290 = 0;
+            static CFAbsoluteTime sLastSampAt290 = 0;
+            sampleMoved290 = NO;
+            if (headFresh290) {
+                BOOL sameBody290 = (sLastSampAddr290 == best.address && sLastSampAt290 > 0);
+                if (sameBody290) {
+                    float sdx290 = tgt.x - sLastSamp290.x;
+                    float sdy290 = tgt.y - sLastSamp290.y;
+                    float sdz290 = tgt.z - sLastSamp290.z;
+                    sampleMoved290 = (sqrtf(sdx290*sdx290 + sdy290*sdy290 + sdz290*sdz290) > 0.01f);
+                }
+                if (sampleMoved290 || !sameBody290 || (nowT - sLastSampAt290) > 0.10) {
+                    sLastSamp290 = tgt; sLastSampAddr290 = best.address; sLastSampAt290 = nowT;
+                }
+            } else {
+                sLastSampAt290 = 0;   // held tick: re-baseline on the next fresh sample
+            }
+            tgtMoving287 = (tgtSpd287 > (sTrkHave ? 0.15f : 0.30f)) || sampleMoved290;
             BOOL inSnap278;
             if (sPinned281) {
                 inSnap278 = residPx281 <= snapPx278 * 1.5f;   // exit hysteresis
@@ -2978,7 +3008,8 @@ static FFMeasSlot *sMeasFind(uint64_t ent) {
             // a strafer's speed in 1-2 ticks instead of 3-4, and the
             // reversal response 2→2.5× so a juking enemy is followed
             // without the old visible lag-then-catch burst.
-            float maxAccel = 0.16f * (dtS * 60.f);   // ≈9.2°/tick per tick ramp
+            float maxAccel = 0.16f * (dtS * 60.f);
+            if (sampleMoved290) maxAccel *= 2.0f;   // #290 ramp at stream rate, not shaper rate   // ≈9.2°/tick per tick ramp
             if (maxAccel < 0.05f) maxAccel = 0.05f;
             if (ownAir278) maxAccel *= 0.6f;
             float stepYaw, stepPit;
@@ -2990,6 +3021,18 @@ static FFMeasSlot *sMeasFind(uint64_t ent) {
                     // (the residual is small inside the zone, and the
                     // slew shaper below still smooths each step).
                     float g287 = 0.85f;
+                    {   // #290 — actuator overdrive, same as outside-snap:
+                        // the camera applies only ~kView of each command, so
+                        // the raw 0.85 glide trails the sample stream by ~half.
+                        float k290 = sViewK;
+                        if (!(k290 > 0.15f)) k290 = 0.15f;
+                        if (k290 > 1.f) k290 = 1.f;
+                        float od290 = 1.f / k290;
+                        if (od290 < 1.f) od290 = 1.f;
+                        if (od290 > 2.5f) od290 = 2.5f;
+                        g287 *= od290;
+                        if (g287 > 2.5f) g287 = 2.5f;
+                    }
                     stepYaw = desYaw * g287; stepPit = desPit * g287;
                     sStepYaw = stepYaw; sStepPit = stepPit;
                 } else {
@@ -3089,6 +3132,11 @@ static FFMeasSlot *sMeasFind(uint64_t ent) {
                 fabsf(rbSkip[3] - q[3]) < 5e-3f;
             if (!canSkip) sAimStuck = NO;
         }
+        // #290 — stream write-through: a freshly Moved head sample earns
+        // its step THIS tick; the identical-quat skip above must not eat
+        // it. (Pin/center-hold below already stand down via tgtMoving287;
+        // torn-pivot and touch holds further down still override.)
+        if (sampleMoved290) canSkip = NO;
         // #281 — TRUE PIN: the crosshair is inside the head's own
         // projected pixel size (snapPx278 above). Write NOTHING this tick —
         // no quat, no rotdir, no counter bump — so the pinned view is rock

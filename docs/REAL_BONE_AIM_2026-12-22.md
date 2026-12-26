@@ -1891,3 +1891,30 @@ Watch on device: `feat289 … gms=0x…` non-zero, spdOrig valid, bits
 0x3/0x1C/0x20/0xC0 as toggled; aim `src=9 trk=1` with non-zero spd on
 movers; `aimView` still-ticks drop on moving targets; ESP survives
 scope open/close without the 1.5 s matrix-lost gap.
+
+## Build 290 (2026-12-26) — stream-rate aim tracking
+
+User (289 device log): "aimbot crosshair-to-head speed = the head-pos read
+speed". The 289 log still showed aimView moved/still splits like 19/198,
+47/282 with turn 0.04-0.69 deg/tick while targets moved at 2-4 m/s: the
+crosshair froze inside the snap pin and jumped at the 1.5x exit.
+Root causes: (a) moving-classification depended on EMA velocity with a
+0.30 m/s gate (deadbanded bone vel misses slow real motion); (b) the
+inside-snap glide (0.85x residual) had NO actuator overdrive, so the
+camera (kView~0.5) landed only ~43% of the step — trailing the stream;
+(c) the identical-quat skip could swallow small per-tick steps.
+Fixes (all in the deep steer block, FFCheat.mm):
+- **Sample-stream classification**: a THIS-tick freshly measured head
+  (any rung except held=8/none=0) that moved >1 cm from the last
+  commanded sample counts as MOVING now (baseline re-anchors on move,
+  body change, or 0.1 s so slow motion accumulates past the noise floor).
+  EMA gate lowered 0.30 -> 0.15 m/s when tracker-fresh.
+- **Glide overdrive**: inside-snap glide multiplies by clamp(1/kView,
+  1, 2.5) like the outside-snap path — the camera lands on the sample.
+- **Slew boost on moved samples**: maxAccel x2 while sampleMoved290.
+- **Write-through**: sampleMoved290 clears the identical-quat skip;
+  pin/center-hold stand down via tgtMoving287; torn-pivot/touch holds
+  still override. Static/held heads keep the exact #281 pin behavior.
+Diag prefix feat289 -> feat290. Watch on device: aimView still-fraction
+collapses on moving targets, turn/tick rises to stream rate, res stays
+near 0 without the snap-exit jumps; static targets unchanged (pinned).
