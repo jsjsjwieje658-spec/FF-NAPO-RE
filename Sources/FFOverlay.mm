@@ -737,6 +737,9 @@ CGPoint FFESPHipProject(FFGameReader *reader, FFVector3 w,
     // previous frame's.
     [reader beginFrameVP];
 
+    // #293 — độn thổ / kéo địch mover (raw transform-list writes).
+    [reader ffTickTweaksUnderground:cfg.underground pullEnemy:cfg.pullEnemy players:players];
+
     [_scratch reset];
     NSMutableArray<FFPlayer *> *boxP = [NSMutableArray arrayWithCapacity:16];
 
@@ -1128,6 +1131,13 @@ CGPoint FFESPHipProject(FFGameReader *reader, FFVector3 w,
         }
     }
 
+    // #293 — a mass instant-clear spike means the ACCEPTED matrix is
+    // wrong (fresh-but-bad): force a validated re-probe instead of
+    // blanking confidently until the frozen detector notices.
+    if (espOob >= 6 && espDrawn == 0 && espGrace == 0 && players.count >= 6) {
+        [reader ffForceVPReprobe292];
+    }
+
     // #103: WHY blank? one line per ≥5 s with per-gate counts.
     BOOL computedBlank = (cfg.espEnabled && _scratch.count == 0 && players.count > 2);
     static CFAbsoluteTime sBlankLogAt = 0;
@@ -1136,10 +1146,10 @@ CGPoint FFESPHipProject(FFGameReader *reader, FFVector3 w,
         float eye3[3] = {0, 0, 0};
         [reader camEye:eye3];
         FFOLog([NSString stringWithFormat:
-            @"ESP blank: players=%lu vpStale=%d why=%d z=%.2f nf=%d tiny=%d oob=%d grace=%d",
+            @"ESP blank: players=%lu vpStale=%d why=%d z=%.2f nf=%d tiny=%d oob=%d grace=%d vpAge=%.2f",
             (unsigned long)players.count, [reader vpIsStale],
             [reader projWhy], (double)[reader effectiveZoom],
-            espNonFinite, espTiny, espOob, espGrace]);
+            espNonFinite, espTiny, espOob, espGrace, (double)[reader vpGoodAge292]]);
     }
 
     // #126 perf: update_data duration + vm_read rate (1 line / 10 s)

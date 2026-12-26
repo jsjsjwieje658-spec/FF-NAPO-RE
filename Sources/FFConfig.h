@@ -57,7 +57,10 @@
 // 2026-12-19 — MISC port từ FFEX (dylib) sang offset v1.135.2
 @property (nonatomic) BOOL fastFire;            // ShootNoReload + ReloadNoConsumeAmmoclip + reload scale
 @property (nonatomic) BOOL fastMedkit;          // PlayerAttributes.InfiniteHealer
-@property (nonatomic) BOOL fastRevive;          // GameModeSetting rescue ratio / trap rescue ms
+@property (nonatomic) BOOL fastRevive;
+@property (nonatomic) BOOL fastFall;              // #293 FallingSpeedUpScale x4 (nhảy dù nhanh)
+@property (nonatomic) BOOL underground;           // #293 độn thổ: pin local y=-60 while ON
+@property (nonatomic) BOOL pullEnemy;             // #293 kéo địch theo tâm khi bắn          // GameModeSetting rescue ratio / trap rescue ms
 
 // Save/Load
 - (void)save;

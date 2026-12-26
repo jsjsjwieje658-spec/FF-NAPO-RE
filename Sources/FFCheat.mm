@@ -251,6 +251,7 @@ static CFAbsoluteTime sAimCandAt287 = 0;
             fc.fastFire    = cfg.fastFire;
             fc.fastMedkit  = cfg.fastMedkit;
             fc.fastRevive  = cfg.fastRevive;
+            fc.fastFall    = cfg.fastFall;      // #293
             fc.noRecoil    = cfg.noRecoil;          // #288 (was never read — dead toggle)
             FFPlayer *lpF = [[FFGameReader shared] localPlayer];
             FFFeaturesTick(lpF.address, matchNow, &fc);
@@ -276,7 +277,7 @@ static CFAbsoluteTime sAimCandAt287 = 0;
                     }
                 }
                 if (hFeat && !anyFeat && sFeatWasAny)
-                    hFeat(@"feat292: all misc features off — snapshot originals restored");
+                    hFeat(@"feat293: all misc features off — snapshot originals restored");
                 sFeatWasAny = anyFeat;
             }
 
@@ -607,6 +608,8 @@ static FFMeasSlot *sMeasFind(uint64_t ent) {
         //   * aimOnAds — engaging while the scope/ADS is up is what the
         //     player expects, and the shot direction is the same channel.
         static CFAbsoluteTime sLastFireAt = 0;
+        static BOOL sSilentSaved293 = NO;            // #293 silent-aim saved quat
+        static float sSilentQ293[4] = {0.f, 0.f, 0.f, 1.f};
         if (trigFire) { sSawTrigger = YES; sLastFireAt = nowT; }
         float holdS = cfg.aimHoldSecs > 0.f ? cfg.aimHoldSecs : 0.15f;
         BOOL holdFire = (sLastFireAt > 0.0 &&
@@ -638,6 +641,12 @@ static FFMeasSlot *sMeasFind(uint64_t ent) {
         if (!engageTrig) {
             [reader ffSetAimLock:0];   // release the lock → game's catch returns
             sAimCandAt287 = 0;         // #287 — real release: restore promptly
+            if (sSilentSaved293) {     // #293 silent: hand the aim quat back untouched
+                uint64_t qa293 = lp.address + OFF_PLAYER_AIM_QUAT;
+                [[FFMemory shared] write:qa293 from:sSilentQ293 size:16];
+                [[FFMemory shared] write:qa293 from:sSilentQ293 size:16];
+                sSilentSaved293 = NO;
+            }
             if (nowT - sAimIdleLog > 4.0) {
                 sAimIdleLog = nowT;
                 void (^h)(NSString *) = reader.logHandler;
@@ -3270,6 +3279,19 @@ static FFMeasSlot *sMeasFind(uint64_t ent) {
         }
 
         if (!canSkip) {
+            // #293 silent aim: snapshot the game's own quat BEFORE our
+            // first write of the burst; restored untouched on idle. The
+            // camLoop + rotDir channels below stay off while silent, so
+            // the CAMERA never turns — only the aim quat carries the
+            // solution to the shot. (Managed SetAimRotation is dead on
+            // this external-reader build, #237 — raw channel only.)
+            if (cfg.aimSilent && !sSilentSaved293) {
+                float cur293[4] = {0.f, 0.f, 0.f, 1.f};
+                if ([mem read:aimAddr to:cur293 size:16]) {
+                    for (int i293 = 0; i293 < 4; i293++) sSilentQ293[i293] = cur293[i293];
+                    sSilentSaved293 = YES;
+                }
+            }
             if (![mem write:aimAddr from:q size:16]) {
                 static CFAbsoluteTime sAimFailAt = 0;
                 if (nowT - sAimFailAt > 5.0) {
@@ -3308,7 +3330,7 @@ static FFMeasSlot *sMeasFind(uint64_t ent) {
             int wroteRotDir = 0, wroteCnt = 0;
             uint64_t rdAddr = lp.address + OFF_PLAYER_ROTATE_DIR;
             float rd[3] = {0.f, 0.f, 0.f};
-            if (cfg.aimRotateDirFallback) {
+            if (cfg.aimRotateDirFallback && !cfg.aimSilent) {   // #293 silent: rotDir turns the camera — off
                 // #281 — THE ROTDIR CHANNEL IS THE ONE THE ENGINE ACTUALLY
                 // INTEGRATES (see above), and it was being fed `dir` =
                 // normalize(tgt - aimSrc) — computed FROM the camera-read
@@ -3394,7 +3416,7 @@ static FFMeasSlot *sMeasFind(uint64_t ent) {
         // close its own loop for as long as the trigger is held.
         static int sCamLoopLast = -1;
         int camLoopNow = 0;
-        if (cfg.aimDriveCamera && haveScreen && haveFocal &&
+        if (!cfg.aimSilent && cfg.aimDriveCamera && haveScreen && haveFocal &&   // #293 silent: camera untouched
             [reader camRotReady] && focalX > 1.f && focalY > 1.f) {
             float vyaw = 0.f, vpitch = 0.f;
             if ([reader camYawPitchYaw:&vyaw pitch:&vpitch]) {

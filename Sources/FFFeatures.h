@@ -75,6 +75,7 @@ typedef struct {
     BOOL  fastFire;
     BOOL  fastMedkit;
     BOOL  fastRevive;
+    BOOL  fastFall;      // #293 FallingSpeedUpScale x4
     BOOL  noRecoil;      // #288 — writes 0 to runtime-discovered Recoil/Scatter *Scale fields
 } FFFeaturesCfg;
 

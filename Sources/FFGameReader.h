@@ -231,6 +231,8 @@ float FFPlayerChestHeight(FFPlayer *p);
 - (BOOL)vpOK;
 - (BOOL)vpFresh292;   // #292 matrix accepted <0.20 s ago (overlay instant-clear gate)
 - (float)vpGoodAge292;
+- (void)ffForceVPReprobe292;   // #293 mass-sentinel spike -> immediate validated re-probe
+- (void)ffTickTweaksUnderground:(BOOL)under pullEnemy:(BOOL)pull players:(NSArray<FFPlayer *> *)players;   // #293 độn thổ + kéo địch
 - (float)tanH;     // hip tan-half currently used by project()
 - (float)screenW;  // projection target size (aim focal fallback)
 - (float)screenH;

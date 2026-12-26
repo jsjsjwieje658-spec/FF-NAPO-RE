@@ -3110,7 +3110,24 @@ static BOOL FFVPish(const float *m) {
             }
         }
     }
-    BOOL vpJunk = (!vpShapeOK || r1v < 1.00f || r1v > 12.0f || focalTorn282 ||
+    // #293 — CROSS-CHECK vs the aim-quat forward (ground truth — the
+    // aim works): a fresh-but-wrong matrix (wrong ring slot / transposed
+    // copy) passes every shape+focal test yet projects the whole room
+    // behind (292 log: oob=14 grace=0 with vpFresh true). Row3 forward
+    // vs _eyeFwd >35 deg = junk -> hold/fallback/re-probe.
+    BOOL vpFwdBad293 = NO;
+    if (_eyeFwdOK && vpShapeOK) {
+        float mfx = m[3], mfy = m[7], mfz = m[11];
+        float mfl = sqrtf(mfx * mfx + mfy * mfy + mfz * mfz);
+        float efl = sqrtf(_eyeFwd[0] * _eyeFwd[0] + _eyeFwd[1] * _eyeFwd[1] +
+                          _eyeFwd[2] * _eyeFwd[2]);
+        if (mfl > 0.01f && efl > 0.01f) {
+            float fd293 = (mfx * _eyeFwd[0] + mfy * _eyeFwd[1] +
+                           mfz * _eyeFwd[2]) / (mfl * efl);
+            if (fd293 < 0.8192f) vpFwdBad293 = YES;   // >35 deg
+        }
+    }
+    BOOL vpJunk = (!vpShapeOK || vpFwdBad293 || r1v < 1.00f || r1v > 12.0f || focalTorn282 ||
                    hipTrans286 || vpFrozen285 ||
                    !isfinite(m[12]) || !isfinite(m[13]) || !isfinite(m[15]) ||
                    fabsf(m[12]) > 1e6f || fabsf(m[13]) > 1e6f);
@@ -6099,6 +6116,143 @@ static uint64_t sAimLockAddr = 0;
     if (_vpGoodAt <= 0) return 999.f;
     float a = (float)(CFAbsoluteTimeGetCurrent() - _vpGoodAt);
     return a < 0.f ? 0.f : a;
+}
+
+// #293 — WRITE an entity's world position by raw memory: adjust the
+// hierarchy-list ENTRY that posExt composes from (list + idx*48, pos
+// triplet at +0). This app is an external reader (task_for_pid), so
+// managed set_position calls are impossible (#237); the list write +
+// verified read-back is the only move available. Delta-applied to the
+// entry so a non-identity parent still lands the body on `dest`.
+- (BOOL)ffWriteEntityWorldPos:(uint64_t)ent pos:(FFVector3)dest {
+    if (!ent) return NO;
+    if (!isfinite(dest.x) || !isfinite(dest.y) || !isfinite(dest.z)) return NO;
+    FFMemory *mem = [FFMemory shared];
+    uint64_t tr = 0;
+    if (![mem read:ent + OFF_ENTITY_TRANSFORM to:&tr size:8] ||
+        tr < 0x100000000ULL || tr > 0x800000000ULL) return NO;
+    FFVector3 cur = [self readWorldPos:ent];
+    if ((cur.x == 0.f && cur.y == 0.f && cur.z == 0.f) ||
+        !isfinite(cur.x + cur.y + cur.z)) return NO;
+    float dx = dest.x - cur.x, dy = dest.y - cur.y, dz = dest.z - cur.z;
+    if (fabsf(dx) + fabsf(dy) + fabsf(dz) < 0.001f) return YES;
+    uint64_t nat = 0;
+    if (![mem read:tr + OFF_MANAGED_CACHED_PTR to:&nat size:8] ||
+        nat < 0x100000000ULL || nat > 0x800000000ULL) return NO;
+    static int sWriteMo293 = -1;
+    int cand293[6] = {0x38, 0x40, 0x30, 0x48, 0x50, 0x28};
+    int tries293 = (sWriteMo293 > 0) ? 1 : 6;
+    for (int ci = -1; ci < tries293; ci++) {
+        int mo = (ci < 0) ? sWriteMo293 : cand293[ci];
+        if (mo <= 0) continue;
+        uint64_t matrix = 0, list = 0;
+        uint32_t index = 0;
+        if (![mem read:nat + (uint64_t)mo to:&matrix size:8]) continue;
+        if (matrix < 0x100000000ULL || matrix > 0x800000000ULL) continue;
+        if (![mem read:nat + (uint64_t)(mo + 8) to:&index size:4]) continue;
+        if (index >= 64) continue;
+        if (![mem read:matrix + 0x18 to:&list size:8]) continue;
+        if (list < 0x100000000ULL || list > 0x800000000ULL) continue;
+        float e3[3] = {0.f, 0.f, 0.f};
+        uint64_t ea = list + (uint64_t)index * 48ULL;
+        if (![mem read:ea to:e3 size:12]) continue;
+        float w3[3] = { e3[0] + dx, e3[1] + dy, e3[2] + dz };
+        if (!isfinite(w3[0]) || !isfinite(w3[1]) || !isfinite(w3[2])) continue;
+        if (![mem write:ea from:w3 size:12]) continue;
+        FFVector3 now2 = [self readWorldPos:ent];
+        float ex = now2.x - dest.x, ey = now2.y - dest.y, ez = now2.z - dest.z;
+        if (sqrtf(ex * ex + ey * ey + ez * ez) < 1.0f) {
+            if (sWriteMo293 != mo) {
+                sWriteMo293 = mo;
+                [self log:[NSString stringWithFormat:
+                    @"ffWritePos layout nat+0x%X idx=%u verified", mo, index]];
+            }
+            return YES;
+        }
+        [mem write:ea from:e3 size:12];   // wrong candidate list: put it back
+    }
+    return NO;
+}
+
+// #293 — per-frame feature mover (độn thổ + kéo địch), called from the
+// overlay pump. Underground pins the local root y at -60 (xz free —
+// the controller keeps moving you under the map; home restored on
+// off). Pull drags the crosshair enemy to eye + forward*3 m while
+// firing: aim up = enemy rises, aim level = enemy out in front.
+- (void)ffTickTweaksUnderground:(BOOL)under pullEnemy:(BOOL)pull
+                        players:(NSArray<FFPlayer *> *)players {
+    FFPlayer *lp = [self localPlayer];
+    if (!lp || !lp.address) return;
+    static BOOL sUnder293 = NO;
+    static FFVector3 sUnderHome293 = {0.f, 0.f, 0.f};
+    if (under) {
+        FFVector3 cur = [self readWorldPos:lp.address];
+        if (!sUnder293) {
+            sUnderHome293 = cur; sUnder293 = YES;
+            [self log:[NSString stringWithFormat:
+                @"underground ON @ (%.1f,%.1f,%.1f) — pinning y=-60 (độn thổ)",
+                cur.x, cur.y, cur.z]];
+        }
+        if (isfinite(cur.x) && (cur.x != 0.f || cur.z != 0.f)) {
+            FFVector3 dest = { cur.x, -60.f, cur.z };
+            [self ffWriteEntityWorldPos:lp.address pos:dest];
+        }
+    } else if (sUnder293) {
+        sUnder293 = NO;
+        [self ffWriteEntityWorldPos:lp.address pos:sUnderHome293];
+        [self log:@"underground OFF — restored pre-dive position"];
+    }
+    if (!pull || !players.count) return;
+    int at293 = 0;
+    BOOL firing293 = [self readFireState:&at293];
+    if (!firing293 && !at293) return;   // kéo only while shooting / aiming
+    if (!_eyeFwdOK) return;
+    float cx = _screenW * 0.5f, cy = _screenH * 0.5f;
+    FFPlayer *best293 = nil;
+    float bestD293 = 1e9f;
+    for (FFPlayer *p in players) {
+        if (!p.alive || p.isTeammate || !p.address || p.address == lp.address) continue;
+        FFVector3 hp = p.headPos;
+        if (!isfinite(hp.x + hp.y + hp.z) || (hp.x == 0.f && hp.z == 0.f)) continue;
+        CGPoint sp = [self w2sX:hp.x y:hp.y z:hp.z];
+        if (!isfinite(sp.x) || !isfinite(sp.y) || sp.x <= -9990.f) continue;
+        float dd = sqrtf((sp.x - cx) * (sp.x - cx) + (sp.y - cy) * (sp.y - cy));
+        if (dd < bestD293) { bestD293 = dd; best293 = p; }
+    }
+    if (!best293 || bestD293 > 180.f) return;
+    float fx = _eyeFwd[0], fy = _eyeFwd[1], fz = _eyeFwd[2];
+    float fl = sqrtf(fx * fx + fy * fy + fz * fz);
+    if (fl < 0.01f) return;
+    fx /= fl; fy /= fl; fz /= fl;
+    FFVector3 dest293 = { _camPos.x + fx * 3.0f,
+                          _camPos.y + fy * 3.0f,
+                          _camPos.z + fz * 3.0f };
+    if ([self ffWriteEntityWorldPos:best293.address pos:dest293]) {
+        static CFAbsoluteTime sPullLog293 = 0;
+        CFAbsoluteTime tP293 = CFAbsoluteTimeGetCurrent();
+        if (tP293 - sPullLog293 > 3.0) {
+            sPullLog293 = tP293;
+            [self log:[NSString stringWithFormat:
+                @"pull: %@ -> (%.1f,%.1f,%.1f) (crosshair %.0fpx)",
+                best293.name.length ? best293.name : @"?",
+                dest293.x, dest293.y, dest293.z, (double)bestD293]];
+        }
+    }
+}
+
+// #293 — mass sentinel/oob spike = the ACCEPTED matrix is wrong (the
+// 292 blanks persisted with vpFresh=YES). Drop the slot so the next
+// beginFrameVP re-probes with per-slot validation vs the local head.
+- (void)ffForceVPReprobe292 {
+    static CFAbsoluteTime sLastForce293 = 0;
+    CFAbsoluteTime nowF = CFAbsoluteTimeGetCurrent();
+    if (nowF - sLastForce293 < 2.0) return;
+    sLastForce293 = nowF;
+    if (!_vpOK) return;
+    _vpOK = NO; _vpNat = 0; _vpOff = 0;
+    _vpStale = NO; _vpStaleAt = 0; _vpGoodAt = 0;
+    _vpNextProbe = nowF;
+    [self log:@"VP: mass sentinel/oob spike — forcing re-probe (wrong-slot suspect)"];
 }
 
 // ============================================================

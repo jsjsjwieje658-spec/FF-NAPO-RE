@@ -24,6 +24,10 @@
     UISwitch *_medSw;
     UISwitch *_revSw;
     UISwitch *_nrSw;
+    UISwitch *_fallSw;    // #293
+    UISwitch *_silentSw;  // #293
+    UISwitch *_underSw;   // #293
+    UISwitch *_pullSw;    // #293
     UIScrollView *_scroll;
     UISlider *_fovSl;
     UISlider *_smoothSl;
@@ -124,7 +128,11 @@
     _fireSw = [self addRow:@"Fast Fire" atY:y]; y += 36;
     _medSw = [self addRow:@"Fast Medkit" atY:y]; y += 36;
     _revSw = [self addRow:@"Fast Revive" atY:y]; y += 36;
-    _nrSw = [self addRow:@"No Recoil" atY:y]; y += 40;
+    _nrSw = [self addRow:@"No Recoil" atY:y]; y += 36;
+    _fallSw = [self addRow:@"Fast Parachute" atY:y]; y += 36;   // #293
+    _silentSw = [self addRow:@"Silent Aim" atY:y]; y += 36;     // #293
+    _underSw = [self addRow:@"Underground" atY:y]; y += 36;     // #293
+    _pullSw = [self addRow:@"Pull Enemy" atY:y]; y += 40;       // #293
     
     // Sliders
     y = [self addSlider:@"FOV" tag:1 min:5 max:60 val:15 atY:y];
@@ -275,6 +283,10 @@
     if (sender == _medSw) cfg.fastMedkit = sender.on;
     if (sender == _revSw) cfg.fastRevive = sender.on;
     if (sender == _nrSw) cfg.noRecoil = sender.on;
+    if (sender == _fallSw) cfg.fastFall = sender.on;         // #293
+    if (sender == _silentSw) cfg.aimSilent = sender.on;      // #293
+    if (sender == _underSw) cfg.underground = sender.on;     // #293
+    if (sender == _pullSw) cfg.pullEnemy = sender.on;        // #293
     [cfg save];
     [self log:[NSString stringWithFormat:@"%@ → %@", sender.on ? @"ON" : @"OFF",
         sender == _espSw ? @"ESP" : sender == _aimSw ? @"Aimbot" :
@@ -528,6 +540,10 @@
     _medSw.on = cfg.fastMedkit;
     _revSw.on = cfg.fastRevive;
     _nrSw.on = cfg.noRecoil;
+    _fallSw.on = cfg.fastFall;       // #293
+    _silentSw.on = cfg.aimSilent;    // #293
+    _underSw.on = cfg.underground;   // #293
+    _pullSw.on = cfg.pullEnemy;      // #293
     {
         struct { NSInteger tag; float v; BOOL dec; } rows289[] = {
             {1, cfg.aimFov, NO}, {2, cfg.aimSmooth, NO},

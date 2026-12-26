@@ -66,6 +66,9 @@
     _fastFire = NO;
     _fastMedkit = NO;
     _fastRevive = NO;
+    _fastFall = NO;       // #293
+    _underground = NO;    // #293
+    _pullEnemy = NO;      // #293
 }
 
 // ============================================================
@@ -113,6 +116,9 @@
     [ud setBool:_fastFire forKey:@"fastFire"];
     [ud setBool:_fastMedkit forKey:@"fastMedkit"];
     [ud setBool:_fastRevive forKey:@"fastRevive"];
+    [ud setBool:_fastFall forKey:@"fastFall"];           // #293
+    [ud setBool:_underground forKey:@"underground"];     // #293
+    [ud setBool:_pullEnemy forKey:@"pullEnemy"];         // #293
     
     [ud synchronize];
 }
@@ -171,6 +177,9 @@
     if ([ud objectForKey:@"fastFire"]) _fastFire = [ud boolForKey:@"fastFire"];
     if ([ud objectForKey:@"fastMedkit"]) _fastMedkit = [ud boolForKey:@"fastMedkit"];
     if ([ud objectForKey:@"fastRevive"]) _fastRevive = [ud boolForKey:@"fastRevive"];
+    if ([ud objectForKey:@"fastFall"]) _fastFall = [ud boolForKey:@"fastFall"];           // #293
+    if ([ud objectForKey:@"underground"]) _underground = [ud boolForKey:@"underground"]; // #293
+    if ([ud objectForKey:@"pullEnemy"]) _pullEnemy = [ud boolForKey:@"pullEnemy"];       // #293
 }
 
 @end

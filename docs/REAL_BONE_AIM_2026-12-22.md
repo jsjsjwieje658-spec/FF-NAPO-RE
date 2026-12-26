@@ -1984,3 +1984,50 @@ Watch on device: ESP qua scope-swap/pivot không còn blank hàng loạt
 sống và địch thật sự ra khung), head dot bám địch nhảy/chạy liên tục,
 feat292 hiện `recoil=ON nrObj=...` và tâm bắn không còn tản khi bật
 No Recoil.
+
+## Build 293 (2026-12-26) — ESP cross-check + recoil klass-pointer + fast-fire interval + fast-fall + silent (raw quat) + độn thổ/kéo địch
+
+User (292 log 14:08 + yêu cầu mới): thêm silent aim (theo "mã nguồn
+dylib kia"), nhảy dù nhanh, cứu nhanh hơn, nạp đạn nhanh hơn, độn thổ,
+kéo địch theo tâm, ghost; fix lỗi dame của fast fire + no recoil.
+Lưu ý: workspace KHÔNG có mã dylib kia (uploads/ chỉ có dump.7z +
+BoneOffsets.md) — silent/ghost làm theo cấu trúc dump + cơ chế sẵn có,
+muốn silent thật cần binary dylib đó (xem cuối mục).
+
+- ESP vẫn blank ở 292 dù vpFresh=true (`oob=14 grace=0`, `stale=0`):
+  ma trận được ACCEPT nhưng sai (slot ring sai/transpose lọt shape
+  check). Fix: cross-check row3-forward của ma trận vs aim-quat
+  forward `_eyeFwd` (>35° = junk → hold/fallback) ngay trong
+  beginFrameVP; spike oob hàng loạt ép re-probe có validate
+  (`ffForceVPReprobe292`, throttle 2 s) thay vì blank tự tin.
+- No Recoil: `p_il2cpp_class_get_name` trả NULL trên máy
+  (`nrObj=:?=1.000`) ⇒ nhận diện impl bằng CLASS POINTER
+  (FFClassByName LGHPMAKCEDJ/JGANGHNCJEN/JHFGNHNJHLM); impl lạ =
+  diag-only, KHÔNG ghi (đoán layout accumulator cho object nhỏ =
+  ghi tràn heap — nghi phạm số 1 của "lỗi dame"). Log 292 còn có
+  `nr=0` — No Recoil đang TẮT trong phiên đó.
+- Fast Fire: drive FireIntervalScaleBuffECA object (Attr+0x270,
+  JGANGHNCJEN) về 0.40 qua đường buff của game; reload ×10→×6
+  (flicker trạng thái reload = nghi phạm dame). Diag `fi=orig->0.40`.
+- Nhảy dù nhanh: `FallingSpeedUpScale` Attr+0x2C4 ×4 (dump+header).
+- Cứu nhanh: trap /10→/20, ratio ×0.25→×0.1 (sàn 0.02).
+- Silent Aim (toggle mới trong menu thật): lưu quat của game lúc bắt
+  đầu burst, tắt camLoop + rotDir (camera không xoay), chỉ kênh quat
+  thô mang lời giải đi bắn, trả quat nguyên vẹn khi idle. Kênh managed
+  SetAimRotation chết (external reader, #237). Hiệu quả phụ thuộc
+  việc đạn spawn đọc quat hay camera-forward — log máy sẽ chốt.
+- Độn thổ + Kéo địch: ghi RAW vào hierarchy-list entry mà posExt
+  compose từ (list + idx*48), delta-apply + verify bằng read-back
+  (`ffWritePos layout ... verified`). Độn thổ: pin y=-60, xz tự do,
+  tắt thì trả vị trí cũ. Kéo: địch gần tâm nhất bay tới
+  eye + forward*3m khi đang bắn (ngắm lên = địch lên cao).
+- Ghost: KHÔNG làm — external reader không có field vị trí-replicated
+  riêng để đóng băng (mọi Vector3 của Player đều obfuscated, đường
+  gửi cần hook). Cần user upload binary/mã dylib kia để lấy offset
+  hàm send + hướng bắn thật cho silent/ghost.
+
+Watch on device: bật đủ Misc (log 292 nr=0/fire=0 là đang tắt) —
+`feat293 ... recoil=ON nrObj=LGHP/ACC=... fi=1.00->0.40 fall=1/...`;
+ESP qua chuyển cảnh không blank hàng loạt kèm dòng
+`VP: mass sentinel/oob spike — forcing re-probe`; silent: tâm đứng
+yên mà đạn vào đầu; underground/pull có dòng log xác nhận ghi được.
