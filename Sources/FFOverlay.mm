@@ -899,7 +899,7 @@ CGPoint FFESPHipProject(FFGameReader *reader, FFVector3 w,
                     continue;
                 }
                 if (FFESPBoxLatchTake(p.address, tUp0, &bLat,
-                                      vpHealthy286 ? 0.5f : 2.5f)) {
+                                      vpHealthy286 ? 0.5f : 1.6f /* #289 was 2.5 — boxes froze at dead positions through long VP outages */)) {
                     [_scratch append:bLat];
                     [boxP addObject:p];
                     espGrace++;
@@ -937,7 +937,7 @@ CGPoint FFESPHipProject(FFGameReader *reader, FFVector3 w,
                     continue;
                 }
                 if (FFESPBoxLatchTake(p.address, tUp0, &bLat,
-                                      vpHealthy286 ? 0.5f : 2.5f)) {
+                                      vpHealthy286 ? 0.5f : 1.6f /* #289 was 2.5 — boxes froze at dead positions through long VP outages */)) {
                     [_scratch append:bLat];
                     [boxP addObject:p];
                     espGrace++;

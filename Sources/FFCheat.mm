@@ -232,7 +232,8 @@ static CFAbsoluteTime sAimCandAt287 = 0;
         static BOOL sFeatWasAny = NO;
         static BOOL sFeatProbeLogged = NO;
         static CFAbsoluteTime sFeatLogAt = 0;
-        uint64_t matchNow = [FFGame shared].matchInstance;
+        uint64_t matchNow = [[FFGameReader shared] currentMatchInstance];   // #289 reader is authoritative — FFGame.matchInstance stays 0 in reader mode (misc gms=0 root cause)
+        if (!matchNow) matchNow = [FFGame shared].matchInstance;
         static uint64_t sMatchSeen = 0;
         if (matchNow != sMatchSeen) {
             sMatchSeen = matchNow;
@@ -275,7 +276,7 @@ static CFAbsoluteTime sAimCandAt287 = 0;
                     }
                 }
                 if (hFeat && !anyFeat && sFeatWasAny)
-                    hFeat(@"feat288: all misc features off — snapshot originals restored");
+                    hFeat(@"feat289: all misc features off — snapshot originals restored");
                 sFeatWasAny = anyFeat;
             }
 
@@ -506,6 +507,14 @@ static FFMeasSlot *sMeasFind(uint64_t ent) {
         float sTrkVel[3] = {0.f, 0.f, 0.f};
         BOOL  sTrkHave = NO;
         float sTrkLag = 0.f;
+        // #289 — real-bone (src=9) velocity from consecutive measured head
+        // samples of the SAME body. The old path zeroed the tracker every
+        // tick, so moving heads never led/glided (user: "aim chậm, không
+        // bắt kịp đầu địch"). EMA + deadband keep bone noise out.
+        static FFVector3 sBonePrevPt = {0.f, 0.f, 0.f};
+        static CFAbsoluteTime sBonePrevAt = 0;
+        static uint64_t sBonePrevAddr = 0;
+        static float sBoneVel[3] = {0.f, 0.f, 0.f};
         // #214 — declared HERE (not at the lead block) because the
         // `aimHead:` line, which sits above it, now prints the lead.
         static float sLeadLastA[3] = {0.f, 0.f, 0.f};
@@ -1141,9 +1150,39 @@ static FFMeasSlot *sMeasFind(uint64_t ent) {
                                 wp.y + (rbh.y - wp.y) * 0.72f,
                                 wp.z + (rbh.z - wp.z) * 0.72f };
                         }
-                        // fresh same-tick read: nothing to lag-compensate
-                        sTrkVel[0] = sTrkVel[1] = sTrkVel[2] = 0.f;
-                        sTrkHave = NO; sTrkLag = 0.f;
+                        // #289 — velocity from consecutive measured samples
+                        // of this body (was: zeroed every tick → src=9 heads
+                        // never led or glided). Same-tick read: lag = dt/2.
+                        if (t.address == sBonePrevAddr && sBonePrevAt > 0) {
+                            float dtB = (float)(nowT - sBonePrevAt);
+                            if (dtB > 0.008f && dtB < 0.10f) {
+                                float vxB = (rbh.x - sBonePrevPt.x) / dtB;
+                                float vyB = (rbh.y - sBonePrevPt.y) / dtB;
+                                float vzB = (rbh.z - sBonePrevPt.z) / dtB;
+                                float spB = sqrtf(vxB*vxB + vyB*vyB + vzB*vzB);
+                                if (spB < 12.f) {
+                                    sBoneVel[0] += (vxB - sBoneVel[0]) * 0.35f;
+                                    sBoneVel[1] += (vyB - sBoneVel[1]) * 0.35f;
+                                    sBoneVel[2] += (vzB - sBoneVel[2]) * 0.35f;
+                                    float spE = sqrtf(sBoneVel[0]*sBoneVel[0] +
+                                                      sBoneVel[1]*sBoneVel[1] +
+                                                      sBoneVel[2]*sBoneVel[2]);
+                                    if (spE < 0.20f) {
+                                        sBoneVel[0] = sBoneVel[1] = sBoneVel[2] = 0.f;   // static head: stay pinned, no noise-chase
+                                    } else {
+                                        sTrkVel[0] = sBoneVel[0];
+                                        sTrkVel[1] = sBoneVel[1];
+                                        sTrkVel[2] = sBoneVel[2];
+                                        sTrkHave = YES;
+                                        sTrkLag = dtB * 0.5f;
+                                    }
+                                } else {
+                                    sBoneVel[0] = sBoneVel[1] = sBoneVel[2] = 0.f;   // teleport/respawn snap: drop the estimate
+                                }
+                            }
+                        }
+                        if (t.address != sBonePrevAddr) sBoneVel[0] = sBoneVel[1] = sBoneVel[2] = 0.f;
+                        sBonePrevPt = rbh; sBonePrevAt = nowT; sBonePrevAddr = t.address;
                         sTrkSrc = 9;
                         t.headMeasAt = nowT;
                         sMeasStore(t.address, rbh, wp, nowT);   // #250
@@ -2529,7 +2568,8 @@ static FFMeasSlot *sMeasFind(uint64_t ent) {
         //     reader that path is unavailable and the camera loop
         //     below stays the driving channel; nothing breaks.
         {
-            uint64_t matchG = [FFGame shared].matchInstance;
+            uint64_t matchG = [reader currentMatchInstance];   // #289 (same reader-authoritative fix)
+            if (!matchG) matchG = [FFGame shared].matchInstance;
             // #219 — THE DEFAULT IS NOW "DO NOT KILL THE ASSIST".
             // The operator wants the game's own aim catch available while
             // the aimbot is on ("để game bắt tâm được khi bật aim bot"),
@@ -3318,7 +3358,7 @@ static FFMeasSlot *sMeasFind(uint64_t ent) {
                 // visibly trailed a moving head. A mild 1.25 boost tightens
                 // the follow without overshoot (the command is re-derived
                 // from the LIVE camera every tick, so it self-corrects).
-                float gain287 = gain * 1.25f;
+                float gain287 = gain * 1.45f;   // #289 was 1.25 — camera channel still trailed strafers (kView~0.5 x 1.25 = 0.63/tick)
                 float dYaw   =  (float)sCamDSignY * gain287 * atanf(rdx / focalX);
                 float dPitch = -(float)sCamDSignP * gain287 * atanf(rdy / focalY);
                 if (fabsf(dYaw) > maxStepRad)

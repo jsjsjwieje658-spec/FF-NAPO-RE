@@ -19,6 +19,12 @@
     UISwitch *_snapSw;
     UISwitch *_hpSw;
     UISwitch *_nameSw;
+    UISwitch *_speedSw;   // #289 MISC — in the REAL menu (FFMenu was never presented)
+    UISwitch *_fireSw;
+    UISwitch *_medSw;
+    UISwitch *_revSw;
+    UISwitch *_nrSw;
+    UIScrollView *_scroll;
     UISlider *_fovSl;
     UISlider *_smoothSl;
     UISlider *_distSl;
@@ -55,19 +61,25 @@
 
 - (void)buildUI {
     CGFloat w = self.view.bounds.size.width;
+    // #289 — scrollable content: the MISC section pushed the log view off
+    // small screens. Everything lands in _scroll (contentSize set at the
+    // end of buildUI); self.view.bounds still drives layout widths.
+    _scroll = [[UIScrollView alloc] initWithFrame:self.view.bounds];
+    _scroll.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    [self.view addSubview:_scroll];
     CGFloat y = 50;
     
     UILabel *title = [[UILabel alloc] initWithFrame:CGRectMake(15, y, w-30, 35)];
     title.text = @"NAPO ESP RE";
     title.textColor = [UIColor cyanColor];
     title.font = [UIFont boldSystemFontOfSize:26];
-    [self.view addSubview:title];
+    [_scroll addSubview:title];
     y += 40;
     
     UIView *sBar = [[UIView alloc] initWithFrame:CGRectMake(15, y, w-30, 30)];
     sBar.backgroundColor = [UIColor colorWithWhite:0.15 alpha:1];
     sBar.layer.cornerRadius = 6;
-    [self.view addSubview:sBar];
+    [_scroll addSubview:sBar];
     
     _statusLabel = [[UILabel alloc] initWithFrame:CGRectMake(10, 0, w-140, 30)];
     _statusLabel.text = @"● IDLE";
@@ -87,7 +99,7 @@
     _playerLabel.text = @"Players: 0";
     _playerLabel.textColor = [UIColor yellowColor];
     _playerLabel.font = [UIFont monospacedDigitSystemFontOfSize:12 weight:UIFontWeightRegular];
-    [self.view addSubview:_playerLabel];
+    [_scroll addSubview:_playerLabel];
     y += 28;
     
     // Toggles — dùng local pointers, không cần double pointer
@@ -96,6 +108,23 @@
     _snapSw = [self addRow:@"Snapline" atY:y]; y += 36;
     _hpSw = [self addRow:@"Health Bar" atY:y]; y += 36;
     _nameSw = [self addRow:@"Player Name" atY:y]; y += 40;
+
+    // #289 — MISC section in the REAL menu. FFMenu.mm carried these rows
+    // since #288 but nothing ever presented FFMenu ("không thấy Misc để
+    // bật/tắt"); FFConfig already persists every field below.
+    FFConfig *cfgUI = [FFConfig shared];   // re-seeded from disk in loadConfig
+    UILabel *miscHdr = [[UILabel alloc] initWithFrame:CGRectMake(15, y, w-30, 22)];
+    miscHdr.text = @"—— MISC ——";
+    miscHdr.textColor = [UIColor cyanColor];
+    miscHdr.font = [UIFont boldSystemFontOfSize:13];
+    [_scroll addSubview:miscHdr];
+    y += 24;
+    _speedSw = [self addRow:@"Speed Hack" atY:y]; y += 36;
+    y = [self addSlider:@"Speed x" tag:4 min:1.0 max:4.0 val:cfgUI.speedMultiplier atY:y];
+    _fireSw = [self addRow:@"Fast Fire" atY:y]; y += 36;
+    _medSw = [self addRow:@"Fast Medkit" atY:y]; y += 36;
+    _revSw = [self addRow:@"Fast Revive" atY:y]; y += 36;
+    _nrSw = [self addRow:@"No Recoil" atY:y]; y += 40;
     
     // Sliders
     y = [self addSlider:@"FOV" tag:1 min:5 max:60 val:15 atY:y];
@@ -113,7 +142,7 @@
     _startBtn.titleLabel.font = [UIFont boldSystemFontOfSize:16];
     _startBtn.layer.cornerRadius = 8;
     [_startBtn addTarget:self action:@selector(startScan) forControlEvents:UIControlEventTouchUpInside];
-    [self.view addSubview:_startBtn];
+    [_scroll addSubview:_startBtn];
     
     _stopBtn = [UIButton buttonWithType:UIButtonTypeSystem];
     _stopBtn.frame = CGRectMake(25 + bw, y, bw, 45);
@@ -125,7 +154,7 @@
     _stopBtn.enabled = NO;
     _stopBtn.alpha = 0.5;
     [_stopBtn addTarget:self action:@selector(stopScan) forControlEvents:UIControlEventTouchUpInside];
-    [self.view addSubview:_stopBtn];
+    [_scroll addSubview:_stopBtn];
     y += 55;
     
     // Log
@@ -133,7 +162,7 @@
     lt.text = @"📋 LOGS";
     lt.textColor = [UIColor cyanColor];
     lt.font = [UIFont boldSystemFontOfSize:13];
-    [self.view addSubview:lt];
+    [_scroll addSubview:lt];
 
     // COPY ALL — dumps the entire log to the clipboard in one tap
     _copyBtn = [UIButton buttonWithType:UIButtonTypeSystem];
@@ -144,10 +173,10 @@
     _copyBtn.titleLabel.font = [UIFont boldSystemFontOfSize:12];
     _copyBtn.layer.cornerRadius = 6;
     [_copyBtn addTarget:self action:@selector(copyLog) forControlEvents:UIControlEventTouchUpInside];
-    [self.view addSubview:_copyBtn];
+    [_scroll addSubview:_copyBtn];
     y += 26;
     
-    CGFloat lh = self.view.bounds.size.height - y - 30;
+    CGFloat lh = 220;   // #289 fixed log height inside the scroll
     _logView = [[UITextView alloc] initWithFrame:CGRectMake(15, y, w-30, lh)];
     _logView.backgroundColor = [UIColor colorWithWhite:0.05 alpha:1];
     _logView.textColor = [UIColor greenColor];
@@ -156,7 +185,8 @@
     _logView.layer.cornerRadius = 6;
     _logView.layer.borderWidth = 1;
     _logView.layer.borderColor = [UIColor colorWithWhite:0.3 alpha:1].CGColor;
-    [self.view addSubview:_logView];
+    [_scroll addSubview:_logView];
+    _scroll.contentSize = CGSizeMake(w, y + lh + 36);   // #289
 }
 
 - (UISwitch *)addRow:(NSString *)name atY:(CGFloat)y {
@@ -175,7 +205,7 @@
     [sw addTarget:self action:@selector(toggleChanged:) forControlEvents:UIControlEventValueChanged];
     [row addSubview:sw];
     
-    [self.view addSubview:row];
+    [_scroll addSubview:row];
     return sw;
 }
 
@@ -190,7 +220,7 @@
     [row addSubview:lb];
     
     UILabel *vl = [[UILabel alloc] initWithFrame:CGRectMake(w-80, 0, 55, 20)];
-    vl.text = [NSString stringWithFormat:@"%.0f", val];
+    vl.text = [NSString stringWithFormat:tag == 4 ? @"%.1f" : @"%.0f", val];   // #289 Speed x decimals
     vl.textColor = [UIColor cyanColor];
     vl.font = [UIFont monospacedDigitSystemFontOfSize:12 weight:UIFontWeightMedium];
     vl.textAlignment = NSTextAlignmentRight;
@@ -205,7 +235,7 @@
     [sl addTarget:self action:@selector(sliderChanged:) forControlEvents:UIControlEventValueChanged];
     [row addSubview:sl];
     
-    [self.view addSubview:row];
+    [_scroll addSubview:row];
     return y + 44;
 }
 
@@ -214,7 +244,7 @@
 // ============================================================
 
 - (void)sliderChanged:(UISlider *)sender {
-    UILabel *vl = [self.view viewWithTag:(int)sender.tag + 100];
+    UILabel *vl = [_scroll viewWithTag:(int)sender.tag + 100];
     if ([vl isKindOfClass:[UILabel class]]) {
         vl.text = [NSString stringWithFormat:@"%.0f", sender.value];
     }
@@ -223,6 +253,7 @@
     if (sender.tag == 1) cfg.aimFov = sender.value;
     if (sender.tag == 2) cfg.aimSmooth = sender.value;
     if (sender.tag == 3) cfg.espMaxDistance = sender.value;
+    if (sender.tag == 4) { cfg.speedMultiplier = sender.value; vl.text = [NSString stringWithFormat:@"%.1f", sender.value]; }   // #289
     [cfg save];
 }
 
@@ -239,10 +270,18 @@
     if (sender == _snapSw) cfg.espSnapline = sender.on;
     if (sender == _hpSw) cfg.espHealth = sender.on;
     if (sender == _nameSw) cfg.espName = sender.on;
+    if (sender == _speedSw) cfg.speedHack = sender.on;    // #289
+    if (sender == _fireSw) cfg.fastFire = sender.on;
+    if (sender == _medSw) cfg.fastMedkit = sender.on;
+    if (sender == _revSw) cfg.fastRevive = sender.on;
+    if (sender == _nrSw) cfg.noRecoil = sender.on;
     [cfg save];
     [self log:[NSString stringWithFormat:@"%@ → %@", sender.on ? @"ON" : @"OFF",
         sender == _espSw ? @"ESP" : sender == _aimSw ? @"Aimbot" :
-        sender == _snapSw ? @"Snapline" : sender == _hpSw ? @"Health" : @"Name"]
+        sender == _snapSw ? @"Snapline" : sender == _hpSw ? @"Health" :
+        sender == _nameSw ? @"Name" : sender == _speedSw ? @"Speed" :
+        sender == _fireSw ? @"FastFire" : sender == _medSw ? @"FastMedkit" :
+        sender == _revSw ? @"FastRevive" : @"NoRecoil"]   // #289
         level:@"CFG"];
 }
 
@@ -482,6 +521,26 @@
     _snapSw.on = cfg.espSnapline;
     _hpSw.on = cfg.espHealth;
     _nameSw.on = cfg.espName;
+    // #289 — MISC states + slider positions seeded from the LIVE config
+    // (buildUI ran before load, so its built-in defaults are stale here).
+    _speedSw.on = cfg.speedHack;
+    _fireSw.on = cfg.fastFire;
+    _medSw.on = cfg.fastMedkit;
+    _revSw.on = cfg.fastRevive;
+    _nrSw.on = cfg.noRecoil;
+    {
+        struct { NSInteger tag; float v; BOOL dec; } rows289[] = {
+            {1, cfg.aimFov, NO}, {2, cfg.aimSmooth, NO},
+            {3, cfg.espMaxDistance, NO}, {4, cfg.speedMultiplier, YES},
+        };
+        for (int i = 0; i < 4; i++) {
+            UISlider *sl = (UISlider *)[_scroll viewWithTag:(int)rows289[i].tag];
+            if ([sl isKindOfClass:[UISlider class]]) sl.value = rows289[i].v;
+            UILabel *lb = (UILabel *)[_scroll viewWithTag:(int)rows289[i].tag + 100];
+            if ([lb isKindOfClass:[UILabel class]])
+                lb.text = [NSString stringWithFormat:rows289[i].dec ? @"%.1f" : @"%.0f", rows289[i].v];
+        }
+    }
 }
 
 @end

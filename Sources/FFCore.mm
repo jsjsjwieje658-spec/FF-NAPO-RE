@@ -20,6 +20,9 @@ fn_il2cpp_field_get_offset        p_il2cpp_field_get_offset = NULL;
 fn_il2cpp_object_get_class        p_il2cpp_object_get_class = NULL;
 fn_il2cpp_class_get_parent        p_il2cpp_class_get_parent = NULL;
 fn_il2cpp_thread_attach           p_il2cpp_thread_attach = NULL;
+fn_il2cpp_image_get_class_count   p_il2cpp_image_get_class_count = NULL;   // #289
+fn_il2cpp_image_get_class         p_il2cpp_image_get_class = NULL;
+fn_il2cpp_class_get_name          p_il2cpp_class_get_name = NULL;
 
 static void *_il2cpp_handle = NULL;
 
@@ -78,6 +81,9 @@ BOOL FFIl2CppInit(void) {
     RESOLVE(il2cpp_object_get_class);
     RESOLVE(il2cpp_class_get_parent);
     RESOLVE(il2cpp_thread_attach);
+    RESOLVE(il2cpp_image_get_class_count);   // #289
+    RESOLVE(il2cpp_image_get_class);
+    RESOLVE(il2cpp_class_get_name);
     #undef RESOLVE
     
     // Verify critical functions

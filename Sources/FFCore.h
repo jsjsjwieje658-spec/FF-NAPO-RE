@@ -24,6 +24,9 @@ typedef void* (*fn_il2cpp_class_get_parent)(void*);
 typedef int (*fn_il2cpp_field_get_type)(void*);
 typedef const char* (*fn_il2cpp_type_get_name)(void*);
 typedef void (*fn_il2cpp_thread_attach)(void*);
+typedef uint32_t (*fn_il2cpp_image_get_class_count)(void*);   // #289 class enumeration (recoil field hunt)
+typedef void* (*fn_il2cpp_image_get_class)(void*, uint32_t);
+typedef const char* (*fn_il2cpp_class_get_name)(void*);
 
 // Resolved function pointers
 extern fn_il2cpp_domain_get              p_il2cpp_domain_get;
@@ -38,6 +41,9 @@ extern fn_il2cpp_field_get_offset        p_il2cpp_field_get_offset;
 extern fn_il2cpp_object_get_class        p_il2cpp_object_get_class;
 extern fn_il2cpp_class_get_parent        p_il2cpp_class_get_parent;
 extern fn_il2cpp_thread_attach           p_il2cpp_thread_attach;
+extern fn_il2cpp_image_get_class_count   p_il2cpp_image_get_class_count;   // #289
+extern fn_il2cpp_image_get_class         p_il2cpp_image_get_class;
+extern fn_il2cpp_class_get_name          p_il2cpp_class_get_name;
 
 // Initialize: resolve all function pointers via dlsym
 BOOL FFIl2CppInit(void);

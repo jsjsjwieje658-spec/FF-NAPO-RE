@@ -1843,3 +1843,51 @@ runOrig=… relOrig=…->… spdOrig=… ratioOrig=…->… trapOrig=…->… re
 Expected on device: bits confirm the writes (spd bits 0x3, fire 0x1C, med
 0x20, rev 0xC0, nr 0x100); attr/gms non-zero; recoil field names listed from
 the real class. FFFeaturesRestoreAll also runs on cheat stop now.
+
+## Build 289 (2026-12-26) — device-test fixes for the three 288 complaints
+
+Device log of build 288 reported: (1) Misc features not visible/toggleable,
+(2) aim slow/jittery, not catching the real head, (3) ESP offset + frozen.
+
+1. **MISC INVISIBLE — root cause: `FFMenu` was never presented.** The real
+   menu is `FFMainVC` in `FFEntry.m`, which had no Misc rows at all; the
+   #288 toggles lived in `FFMenu.mm`, a view nothing ever puts on screen.
+   Fix: a real MISC section in `FFEntry.m` (Speed Hack + Speed x slider,
+   Fast Fire, Fast Medkit, Fast Revive, No Recoil), all wired to the
+   already-persisted `FFConfig` fields, seeded from the live config in
+   `loadConfig` (buildUI runs before load). The whole panel now sits in a
+   UIScrollView so the section does not push the log off small screens.
+2. **REVIVE `gms=0x0` — root cause: wrong match source.** `FFCheat` fed
+   `FFFeatures` (and aim assist) `[FFGame shared].matchInstance`, which is
+   0 in the reader path. The reader (`FFGameReader`) re-reads
+   CurrentMatchGame every tick. Fix: new `currentMatchInstance` accessor;
+   `matchNow`/`matchG` prefer it (FFGame value kept as fallback).
+3. **SPEED snapshot invalid (`spdOrig=-1`)**: sanity lower bound 0.5
+   rejected legit slow-base values, and a field that read insane at
+   snapshot time (match loading) stayed invalid forever. Fix: bound
+   widened to 0.05 + per-tick HEAL of missing fields, but only while their
+   group was never applied (after an apply the live value is ours).
+4. **AIM lag on the real-bone path (src=9)**: the measurement branch zeroed
+   the tracker every tick, so `sTrkHave` was never set → no lead, and
+   `tgtMoving287` stayed false → moving heads sat in the snap pin with zero
+   writes until the residual blew past 1.5x (lag, then jump). Fix: velocity
+   from consecutive measured head samples of the same body (EMA 0.35,
+   deadband 0.20 m/s, spike/teleport drops the estimate); camLoop gain
+   1.25 -> 1.45 (kView~0.5 still leaves loop gain < 1).
+5. **ESP offset/frozen through scope swaps**: on a camera swap the VP slot
+   moves to a different native object; re-acquiring took seconds (usable()
+   gauntlet / async pass-2) while the 1.0 s hold kept serving the PRE-swap
+   matrix (offset boxes) and then boxes froze on the latch for up to 2.5 s.
+   Fix: a 4-slot ring of recently-good (nat,off) pairs tried first in
+   `probeVP` (hip + scope cameras live in a small pool); hold window
+   1.0 s -> 0.60 s; unhealthy-VP latch serve 2.5 s -> 1.6 s.
+6. **NO RECOIL honest hunt**: PlayerAttributes has no Recoil/Scatter field
+   at all. Needles widened (Spread/Dispersion) and a one-time class scan
+   (new il2cpp image/class enumeration in FFCore) reports where the fields
+   live: `recoilClasses=[Class.field@off …]` in the diag line. Driving
+   still targets PlayerAttributes fields only (the object we hold).
+Diag prefix bumped feat288 -> feat289 in FFFeatures/FFCheat.
+Watch on device: `feat289 … gms=0x…` non-zero, spdOrig valid, bits
+0x3/0x1C/0x20/0xC0 as toggled; aim `src=9 trk=1` with non-zero spd on
+movers; `aimView` still-ticks drop on moving targets; ESP survives
+scope open/close without the 1.5 s matrix-lost gap.

@@ -211,6 +211,7 @@ float FFPlayerChestHeight(FFPlayer *p);
 
 // Get current match status
 - (int)matchStatus;
+- (uint64_t)currentMatchInstance;   // #289 reader-authoritative MatchGame* (FFGame's copy stays 0 in reader mode)
 
 // Get all entities (players + vehicles + items)
 - (NSArray *)allEntities;

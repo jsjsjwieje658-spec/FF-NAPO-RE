@@ -113,6 +113,9 @@ extern "C" void *memmem(const void *haystack, size_t haystackLen,
     BOOL     _vpFailLogged;       // first-failure log only (no spam)
     uint64_t _vpSeenNat286;       // #286 last GOOD native — survives the 1.5 s drop
     uint32_t _vpSeenOff286;       // #286 last GOOD offset — fast re-acquire slot
+    uint64_t _vpRingNat[4];       // #289 recent good VP slots (hip/scope camera pool)
+    uint32_t _vpRingOff[4];
+    int      _vpRingN;
     // #105: live camera eye — managed transform for posExt WORLD walk,
     // frozen-eye detection, derived axis eye from the local aim quat.
     uint64_t _camTrM;
@@ -2290,6 +2293,7 @@ static BOOL FFVPish(const float *m) {
 - (uint64_t)vpNat { return _vpNat; }
 - (uint32_t)vpOff { return _vpOff; }
 - (BOOL)vpIsStale { return _vpStale; }
+- (uint64_t)currentMatchInstance { return _matchInstance; }   // #289
 
 // #138 — applied from the background pass-2 scan. Must only RUN when
 // the current _vpOK is still NO (nobody else beat us with pass1) —
@@ -2457,8 +2461,16 @@ static BOOL FFVPish(const float *m) {
         // #286 — the remembered slot (survives the 1.5 s drop that zeroes
         // _vpOff): the swap re-creates the camera object at the SAME
         // address+offset, so read THAT slot first.
-        uint64_t fNat = _vpSeenNat286 ? _vpSeenNat286 : nats[0];
-        uint32_t fOff = _vpSeenOff286 ? _vpSeenOff286 : _vpOff;
+        // #289 — SLOT RING first: the hip and scope cameras live in a
+        // small pool of native objects; a swap re-creates one of them, so
+        // trying every remembered good slot repairs the swap in ≤1 probe
+        // (0.25 s) instead of the multi-second usable() gauntlet.
+        uint64_t ringNat_[5]; uint32_t ringOff_[5]; int ringN_ = 0;
+        for (int ri_ = 0; ri_ < _vpRingN && ringN_ < 5; ri_++) { ringNat_[ringN_] = _vpRingNat[ri_]; ringOff_[ringN_] = _vpRingOff[ri_]; ringN_++; }
+        if (_vpSeenNat286 && ringN_ < 5) { ringNat_[ringN_] = _vpSeenNat286; ringOff_[ringN_] = _vpSeenOff286 ? _vpSeenOff286 : _vpOff; ringN_++; }
+        for (int rSlot_ = 0; rSlot_ < ringN_; rSlot_++) {
+        uint64_t fNat = ringNat_[rSlot_];
+        uint32_t fOff = ringOff_[rSlot_];
         if (fNat >= 0x100000000ULL && fNat <= 0x800000000ULL &&
             fOff != 0 && fOff < 0x1000) {
             float mk[16];
@@ -2477,7 +2489,7 @@ static BOOL FFVPish(const float *m) {
                     _vpNat = fNat;
                     _vpOff = fOff;
                     _vpOK = YES;
-                    _vpSeenNat286 = fNat;
+                    _vpSeenNat286 = fNat; { uint64_t rn_ = _vpNat; uint32_t ro_ = _vpOff; BOOL dup_ = NO; for (int ri_ = 0; ri_ < _vpRingN; ri_++) if (_vpRingNat[ri_] == rn_ && _vpRingOff[ri_] == ro_) { dup_ = YES; break; } if (!dup_) { if (_vpRingN < 4) { _vpRingNat[_vpRingN] = rn_; _vpRingOff[_vpRingN] = ro_; _vpRingN++; } else { memmove(&_vpRingNat[0], &_vpRingNat[1], 3 * sizeof(uint64_t)); memmove(&_vpRingOff[0], &_vpRingOff[1], 3 * sizeof(uint32_t)); _vpRingNat[3] = rn_; _vpRingOff[3] = ro_; } } }   // #289 ring push
                     _vpSeenOff286 = fOff;
                     [self log:[NSString stringWithFormat:
                         @"VP matrix @0x%llX+0x%X (m0=%.2f m5=%.2f m11=%.2f m15=%.2f) [fast re-acquire]",
@@ -2486,6 +2498,7 @@ static BOOL FFVPish(const float *m) {
                 }
             }
         }
+        }   // #289 ring loop exhausted — fall through to the offset pass
     }
     if (!_vpD8Logged && (nats[0] < 0x100000000ULL || nats[0] > 0x800000000ULL)) {
         _vpD8Logged = YES;
@@ -2520,7 +2533,7 @@ static BOOL FFVPish(const float *m) {
                 _vpNat = nats[ni];
                 _vpOff = pref[pi];
                 _vpOK = YES;
-                _vpSeenNat286 = nats[ni];
+                _vpSeenNat286 = nats[ni]; { uint64_t rn_ = _vpNat; uint32_t ro_ = _vpOff; BOOL dup_ = NO; for (int ri_ = 0; ri_ < _vpRingN; ri_++) if (_vpRingNat[ri_] == rn_ && _vpRingOff[ri_] == ro_) { dup_ = YES; break; } if (!dup_) { if (_vpRingN < 4) { _vpRingNat[_vpRingN] = rn_; _vpRingOff[_vpRingN] = ro_; _vpRingN++; } else { memmove(&_vpRingNat[0], &_vpRingNat[1], 3 * sizeof(uint64_t)); memmove(&_vpRingOff[0], &_vpRingOff[1], 3 * sizeof(uint32_t)); _vpRingNat[3] = rn_; _vpRingOff[3] = ro_; } } }   // #289 ring push
                 _vpSeenOff286 = pref[pi];
                 [self log:[NSString stringWithFormat:
                     @"VP matrix @%s+0x%X (m0=%.2f m5=%.2f m11=%.2f m15=%.2f)",
@@ -3091,7 +3104,7 @@ static BOOL FFVPish(const float *m) {
         _vpStaleAt = 0;
         _vpGoodAt = now;
         _vpSeenNat286 = _vpNat;      // #286 — remember the live slot
-        _vpSeenOff286 = _vpOff;
+        _vpSeenOff286 = _vpOff; { uint64_t rn_ = _vpNat; uint32_t ro_ = _vpOff; BOOL dup_ = NO; for (int ri_ = 0; ri_ < _vpRingN; ri_++) if (_vpRingNat[ri_] == rn_ && _vpRingOff[ri_] == ro_) { dup_ = YES; break; } if (!dup_) { if (_vpRingN < 4) { _vpRingNat[_vpRingN] = rn_; _vpRingOff[_vpRingN] = ro_; _vpRingN++; } else { memmove(&_vpRingNat[0], &_vpRingNat[1], 3 * sizeof(uint64_t)); memmove(&_vpRingOff[0], &_vpRingOff[1], 3 * sizeof(uint32_t)); _vpRingNat[3] = rn_; _vpRingOff[3] = ro_; } } }   // #289 ring push
         if (acquire286) {
             static CFAbsoluteTime sAcqLog286 = 0;
             if (now - sAcqLog286 > 3.0) {
@@ -3101,7 +3114,7 @@ static BOOL FFVPish(const float *m) {
         }
         return;
     }
-    if (_vpGoodAt > 0 && now - _vpGoodAt < 1.00) {
+    if (_vpGoodAt > 0 && now - _vpGoodAt < 0.60 /* #289 was 1.00: ring re-acquire is fast now; a long hold mostly served a wrong (pre-swap) matrix = offset boxes */) {
         // #286 — hold the last good matrix for 1.0 s (was 0.40 s):
         // a scope camera swap junked the read for 0.4-1.5 s and the
         // old window expired INSIDE the swap, flipping every box to

@@ -59,8 +59,8 @@ static int sAppliedAttr = 0;       // group mask currently written into sAttr.ob
 static BOOL sAppliedRevive = NO;
 enum { G_SPEED = 1, G_FIRE = 2, G_MED = 4, G_NR = 8 };
 
-static char sStatus[512] = "feat288: idle";
-static char sDiag[512] = "feat288 diag: unresolved (IL2CPP class lookup pending)";
+static char sStatus[512] = "feat289: idle";
+static char sDiag[512] = "feat289 diag: unresolved (IL2CPP class lookup pending)";
 static CFAbsoluteTime sLastTick = 0;
 
 // ---- runtime-resolved field offsets (hardcoded fallback from FFOffsets.h)
@@ -135,7 +135,8 @@ static void fff_discoverRecoil(void *klass) {
         while ((field = p_il2cpp_class_get_fields(k, &iter))) {
             const char *name = p_il2cpp_field_get_name(field);
             if (!name) continue;
-            if (!fff_containsCI(name, "Recoil") && !fff_containsCI(name, "Scatter"))
+            if (!fff_containsCI(name, "Recoil") && !fff_containsCI(name, "Scatter") &&
+                !fff_containsCI(name, "Spread") && !fff_containsCI(name, "Dispersion"))   // #289 wider needles
                 continue;
             uint32_t off = p_il2cpp_field_get_offset(field);
             // probe list: every match, name@offset
@@ -156,6 +157,64 @@ static void fff_discoverRecoil(void *klass) {
         k = p_il2cpp_class_get_parent ? p_il2cpp_class_get_parent(k) : NULL;
     }
     if (!sNrList[0]) snprintf(sNrList, sizeof(sNrList), "NONE");
+}
+
+static char sNrClassList[384] = "";
+static BOOL sNrClassScanned = NO;
+// #289 — where do the recoil/spread fields actually LIVE? PlayerAttributes
+// has none (diag said NONE), so enumerate every class once and report
+// Class.field@offset for weapon-ish classes (diag only — we can only DRIVE
+// fields on objects we hold, i.e. PlayerAttributes).
+static void fff_scanRecoilClasses(void) {
+    if (sNrClassScanned) return;
+    if (!p_il2cpp_domain_get || !p_il2cpp_domain_get_assemblies ||
+        !p_il2cpp_assembly_get_image || !p_il2cpp_image_get_class_count ||
+        !p_il2cpp_image_get_class || !p_il2cpp_class_get_name ||
+        !p_il2cpp_class_get_fields || !p_il2cpp_field_get_name ||
+        !p_il2cpp_field_get_offset) {
+        snprintf(sNrClassList, sizeof(sNrClassList), "unavailable (il2cpp class enum missing)");
+        return;
+    }
+    void *domain = p_il2cpp_domain_get();
+    if (!domain) return;
+    uint32_t asmCount = 0;
+    void *asms = p_il2cpp_domain_get_assemblies(domain, &asmCount);
+    if (!asms || asmCount == 0) return;   // assemblies not loaded yet — retry next resolve
+    sNrClassScanned = YES;
+    sNrClassList[0] = '\0';
+    int hits = 0;
+    for (uint32_t ai = 0; ai < asmCount; ai++) {
+        void *image = p_il2cpp_assembly_get_image(((void **)asms)[ai]);
+        if (!image) continue;
+        uint32_t nCls = p_il2cpp_image_get_class_count(image);
+        for (uint32_t ci = 0; ci < nCls; ci++) {
+            void *k = p_il2cpp_image_get_class(image, ci);
+            if (!k) continue;
+            const char *cn = p_il2cpp_class_get_name(k);
+            if (!cn) continue;
+            if (!fff_containsCI(cn, "Weapon") && !fff_containsCI(cn, "Gun") &&
+                !fff_containsCI(cn, "Recoil") && !fff_containsCI(cn, "Scatter") &&
+                !fff_containsCI(cn, "Spread") && !fff_containsCI(cn, "Attr"))
+                continue;
+            void *iter = NULL; void *field;
+            while ((field = p_il2cpp_class_get_fields(k, &iter))) {
+                const char *fn = p_il2cpp_field_get_name(field);
+                if (!fn) continue;
+                if (!fff_containsCI(fn, "Recoil") && !fff_containsCI(fn, "Scatter") &&
+                    !fff_containsCI(fn, "Spread") && !fff_containsCI(fn, "Dispersion"))
+                    continue;
+                uint32_t off = p_il2cpp_field_get_offset(field);
+                size_t used = strlen(sNrClassList);
+                if (used < sizeof(sNrClassList) - 72)
+                    snprintf(sNrClassList + used, sizeof(sNrClassList) - used,
+                             "%s%s.%s@0x%X", used ? " " : "", cn, fn, off);
+                if (++hits >= 24) break;
+            }
+            if (hits >= 24) break;
+        }
+        if (hits >= 24) break;
+    }
+    if (!sNrClassList[0]) snprintf(sNrClassList, sizeof(sNrClassList), "NONE");
 }
 
 static void fff_resolveFields(void) {
@@ -186,8 +245,9 @@ static void fff_resolveFields(void) {
     }
 
     fff_discoverRecoil(attrKlass);
+    fff_scanRecoilClasses();   // #289
     snprintf(sDiag, sizeof(sDiag),
-             "feat288 diag: run=0x%X(%s) reload=0x%X(%s) shootNR=0x%X(%s) "
+             "feat289 diag: run=0x%X(%s) reload=0x%X(%s) shootNR=0x%X(%s) "
              "consume=0x%X heal=0x%X(%s) playerSpeed=0x%X(%s) "
              "ratio=0x%X(%s) trapMS=0x%X(%s) | recoilFields=[%s] recoilTargets=%d",
              sOffRun, srcRun ? "name" : "hard", sOffReload, srcRel ? "name" : "hard",
@@ -195,6 +255,7 @@ static void fff_resolveFields(void) {
              srcHeal ? "name" : "hard", sOffPlayerSpeed, srcSpd ? "name" : "hard",
              sOffRatio, srcRatio ? "name" : "hard", sOffTrap, srcTrap ? "name" : "hard",
              sNrList, sNrTargetCount);
+    { size_t u_ = strlen(sDiag); snprintf(sDiag + u_, sizeof(sDiag) - u_, " | recoilClasses=[%s]", sNrClassList); }   // #289
     sResolved = YES;
 }
 
@@ -214,7 +275,7 @@ static void fff_snapshotAttr(uint64_t attr, uint64_t player) {
     if (fff_rdF(attr + sOffReload, &v) && fff_saneF(v, 0.001f, 1000.f)) {
         sAttr.reloadScale = v; sAttr.reloadOK = YES;
     }
-    if (player && fff_rdF(player + sOffPlayerSpeed, &v) && fff_saneF(v, 0.5f, 40.f)) {
+    if (player && fff_rdF(player + sOffPlayerSpeed, &v) && fff_saneF(v, 0.05f, 40.f)) {   // #289 was 0.5f — legit slow-base Speed read invalid forever (spdOrig=-1)
         sAttr.playerSpeed = v; sAttr.speedOK = YES;
     }
     sAttr.boolsOK = fff_rdB(attr + sOffShoot, &sAttr.shootNoReload) &&
@@ -341,6 +402,44 @@ static int fff_applyRevive(void) {
     return bits;
 }
 
+// #289 — snapshot HEAL: a field that read insane at snapshot time (match
+// still loading: zeros) stays invalid forever otherwise (spdOrig=-1 on the
+// device). Retry missing fields each tick — but ONLY while their group was
+// never applied (after an apply the live value is ours, not the original).
+static void fff_healAttr(void) {
+    float v;
+    if (!sAttr.runOK && !(sAppliedAttr & G_SPEED) &&
+        fff_rdF(sAttr.obj + sOffRun, &v) && fff_saneF(v, 0.001f, 1000.f)) {
+        sAttr.runScale = v; sAttr.runOK = YES;
+    }
+    if (!sAttr.reloadOK && !(sAppliedAttr & G_FIRE) &&
+        fff_rdF(sAttr.obj + sOffReload, &v) && fff_saneF(v, 0.001f, 1000.f)) {
+        sAttr.reloadScale = v; sAttr.reloadOK = YES;
+    }
+    if (!sAttr.speedOK && sAttr.player &&
+        fff_rdF(sAttr.player + sOffPlayerSpeed, &v) && fff_saneF(v, 0.05f, 40.f)) {
+        sAttr.playerSpeed = v; sAttr.speedOK = YES;   // never written while !speedOK — always safe
+    }
+    if (!sAttr.boolsOK && !(sAppliedAttr & (G_FIRE | G_MED))) {
+        sAttr.boolsOK = fff_rdB(sAttr.obj + sOffShoot, &sAttr.shootNoReload) &&
+                        fff_rdB(sAttr.obj + sOffConsume, &sAttr.reloadNoConsume) &&
+                        fff_rdB(sAttr.obj + sOffHeal, &sAttr.infiniteHealer);
+    }
+}
+static void fff_healRevive(void) {
+    if (sAppliedRevive) return;
+    float v;
+    if (!sRev.ratioOK && fff_rdF(sRev.gms + sOffRatio, &v) && fff_saneF(v, 0.01f, 10.f)) {
+        sRev.ratio = v; sRev.ratioOK = YES;
+    }
+    if (!sRev.trapOK) {
+        int32_t ms = 0;
+        if ([[FFMemory shared] read:sRev.gms + sOffTrap to:&ms size:4] && ms > 0 && ms < 3600000) {
+            sRev.trapMs = ms; sRev.trapOK = YES;
+        }
+    }
+}
+
 void FFFeaturesReset(void) {
     // Match ended: the snapshotted objects are dying with the match,
     // so restore is pointless (and unsafe). Drop and re-snapshot the
@@ -351,7 +450,7 @@ void FFFeaturesReset(void) {
     sAppliedAttr = 0;
     sAppliedRevive = NO;
     sLastTick = 0;
-    snprintf(sStatus, sizeof(sStatus), "feat288: reset (match change)");
+    snprintf(sStatus, sizeof(sStatus), "feat289: reset (match change)");
 }
 
 void FFFeaturesRestoreAll(void) {
@@ -397,6 +496,8 @@ void FFFeaturesTick(uint64_t localPlayer, uint64_t matchGame,
 
     if (wantAttr && attr && !sAttr.valid) fff_snapshotAttr(attr, localPlayer);
     if (cfg->fastRevive && gms && !sRev.valid) fff_snapshotRevive(gms);
+    if (sAttr.valid) fff_healAttr();                    // #289
+    if (cfg->fastRevive && sRev.valid) fff_healRevive();
 
     // ---- per-group off-transitions restore immediately (one toggle
     // off must not leave its patch alive behind another feature).
@@ -419,7 +520,7 @@ void FFFeaturesTick(uint64_t localPlayer, uint64_t matchGame,
     // ---- status (orig->want proves the semantics on the device log)
     const char *nrName = sNrTargetCount ? sNrTargets[0].name : "NONE";
     snprintf(sStatus, sizeof(sStatus),
-             "feat288 spd=%d fire=%d med=%d rev=%d nr=%d bits=0x%X "
+             "feat289 spd=%d fire=%d med=%d rev=%d nr=%d bits=0x%X "
              "attr=0x%llX gms=0x%llX | runOrig=%.2f relOrig=%.2f->%.1f "
              "spdOrig=%.1f ratioOrig=%.2f->%.2f trapOrig=%d->%d recoil=%s",
              cfg->speedX2 && sAttr.valid ? 1 : 0,
