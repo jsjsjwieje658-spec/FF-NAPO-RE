@@ -57,6 +57,18 @@ typedef struct {
     float    skyMax;  BOOL skyMaxOK;   // #294 SkyDivingMaxVSpeed
 } FFReviveSnap;
 
+// #295 — skydiving band is a FAST-FALL feature (parachute VM speeds),
+// NOT revive. It was wrongly gated on fastRevive (never snapshotted
+// unless revive was on) and used a positive-only sane gate (fall speeds
+// are NEGATIVE → always rejected → sky=-1.0). Own snapshot + magnitude
+// gate + heal retry, decoupled from sRev.
+typedef struct {
+    uint64_t gms;
+    float    min;  BOOL minOK;
+    float    max;  BOOL maxOK;
+} FFSkySnap;
+static FFSkySnap sSky;
+
 static FFAttrSnap  sAttr;
 static FFReviveSnap sRev;
 static int sAppliedAttr = 0;       // group mask currently written into sAttr.obj
@@ -242,6 +254,11 @@ static void fff_snapshotFiObj(uint64_t attr) {
 static BOOL fff_ptr(uint64_t p) { return (p > 0x100000000ULL && p < 0x800000000ULL); }
 static BOOL fff_saneF(float v, float lo, float hi) {
     return (v == v) && (v > lo) && (v < hi) && isfinite(v);
+}
+// #295 — magnitude gate: accept NEGATIVE values (skydiving vertical
+// speeds are negative while falling). |v| in [lo, hi].
+static BOOL fff_saneMag(float v, float lo, float hi) {
+    return (v == v) && isfinite(v) && (fabsf(v) >= lo) && (fabsf(v) <= hi);
 }
 
 static BOOL fff_rdF(uint64_t a, float *v) { return [[FFMemory shared] read:a to:v size:4]; }
@@ -498,12 +515,40 @@ static void fff_snapshotRevive(uint64_t gms) {
     if ([[FFMemory shared] read:gms + sOffTrap to:&ms size:4] && ms > 0 && ms < 3600000) {
         sRev.trapMs = ms; sRev.trapOK = YES;
     }
-    if (fff_rdF(gms + sOffSkyMin293, &v) && fff_saneF(v, 0.01f, 200.f)) {   // #294
-        sRev.skyMin = v; sRev.skyMinOK = YES;
+    // #295 — sky band moved to its own fastFall-gated snapshot (sSky);
+    // it was wrongly snapshotted here (gated fastRevive) with a positive-
+    // only gate. See fff_snapshotSky below.
+}
+
+// #295 — skydiving VM-speed band: fast-fall feature, magnitude gate.
+static void fff_snapshotSky(uint64_t gms) {
+    sSky.gms = gms;
+    float v;
+    if (fff_rdF(gms + sOffSkyMin293, &v) && fff_saneMag(v, 0.01f, 300.f)) {
+        sSky.min = v; sSky.minOK = YES;
     }
-    if (fff_rdF(gms + sOffSkyMax293, &v) && fff_saneF(v, 0.01f, 300.f)) {   // #294
-        sRev.skyMax = v; sRev.skyMaxOK = YES;
+    if (fff_rdF(gms + sOffSkyMax293, &v) && fff_saneMag(v, 0.01f, 300.f)) {
+        sSky.max = v; sSky.maxOK = YES;
     }
+}
+static void fff_healSky(void) {
+    float v;
+    if (!sSky.minOK && fff_rdF(sSky.gms + sOffSkyMin293, &v) && fff_saneMag(v, 0.01f, 300.f)) {
+        sSky.min = v; sSky.minOK = YES;
+    }
+    if (!sSky.maxOK && fff_rdF(sSky.gms + sOffSkyMax293, &v) && fff_saneMag(v, 0.01f, 300.f)) {
+        sSky.max = v; sSky.maxOK = YES;
+    }
+}
+static int fff_applySky(void) {
+    int bits = 0;
+    if (sSky.minOK && fff_wrF(sSky.gms + sOffSkyMin293, sSky.min * 3.f)) bits |= 1024;
+    if (sSky.maxOK && fff_wrF(sSky.gms + sOffSkyMax293, sSky.max * 3.f)) bits |= 1024;
+    return bits;
+}
+static void fff_restoreSky(void) {
+    if (sSky.minOK) fff_wrF(sSky.gms + sOffSkyMin293, sSky.min);
+    if (sSky.maxOK) fff_wrF(sSky.gms + sOffSkyMax293, sSky.max);
 }
 
 // ---- per-group restores (to the SNAPSHOT objects, never the live ones)
@@ -618,18 +663,12 @@ static int fff_applyFall(void) {
         if (want > 30.f) want = 30.f;
         if (fff_wrF(sAttr.obj + sOffFall293, want)) bits |= 1024;
     }
-    if (sRev.valid) {
-        if (sRev.skyMinOK && fff_wrF(sRev.gms + sOffSkyMin293, sRev.skyMin * 3.f)) bits |= 1024;
-        if (sRev.skyMaxOK && fff_wrF(sRev.gms + sOffSkyMax293, sRev.skyMax * 3.f)) bits |= 1024;
-    }
+    bits |= fff_applySky();   // #295 sky band now in the fastFall group
     return bits;
 }
 static void fff_restoreFall(void) {
     if (sAttr.fallOK) fff_wrF(sAttr.obj + sOffFall293, sAttr.fallScale);
-    if (sRev.valid) {   // #294
-        if (sRev.skyMinOK) fff_wrF(sRev.gms + sOffSkyMin293, sRev.skyMin);
-        if (sRev.skyMaxOK) fff_wrF(sRev.gms + sOffSkyMax293, sRev.skyMax);
-    }
+    fff_restoreSky();   // #295 sky band now in the fastFall group
 }
 static int fff_applyRecoil(void) {
     // #292 — zero the scatter-scale VALUE inside each referenced scale
@@ -640,10 +679,14 @@ static int fff_applyRecoil(void) {
     int bits = 0;
     for (int i = 0; i < FF_NR_OBJS; i++) {
         FFNrObjSnap *s = &sNrObj[i];
-        if (!s->valid || !fff_ptr(s->obj)) continue;
-        // #294 — write ONLY the cached-value float (off[0]): zeroing
-        // all five accumulator floats also nuked its bounds fields.
-        if (s->nOff > 0 && fff_wrRaw(s->obj + s->off[0], 0)) bits |= 256;
+        if (!s->valid || !fff_ptr(s->obj) || !s->nOff) continue;
+        // #295 — zero EVERY cached-value float the accumulator holds
+        // (0x18..0x28). #294 wrote only off[0]=0x18, but the live
+        // multiplier the game reads can sit at any of the five, so a
+        // single write left recoil alive. Restore writes all five raw
+        // bytes back, so this is the exact inverse.
+        for (int j = 0; j < s->nOff; j++)
+            if (fff_wrRaw(s->obj + s->off[j], 0)) bits |= 256;
     }
     return bits;
 }
@@ -702,6 +745,7 @@ void FFFeaturesReset(void) {
     // class-level and survives.
     memset(&sAttr, 0, sizeof(sAttr));
     memset(&sRev, 0, sizeof(sRev));
+    memset(&sSky, 0, sizeof(sSky));   // #295
     sAppliedAttr = 0;
     sAppliedRevive = NO;
     sLastTick = 0;
@@ -712,6 +756,7 @@ void FFFeaturesRestoreAll(void) {
     if (sAttr.valid) fff_restoreSpeed(), fff_restoreFire(),
                     fff_restoreMed(), fff_restoreRecoil();
     if (sRev.valid) fff_restoreRevive();
+    fff_restoreSky();   // #295
     sAppliedAttr = 0;
     sAppliedRevive = NO;
     sAttr.valid = NO;
@@ -748,11 +793,17 @@ void FFFeaturesTick(uint64_t localPlayer, uint64_t matchGame,
         memset(&sRev, 0, sizeof(sRev));
         sAppliedRevive = NO;
     }
+    if ((sSky.minOK || sSky.maxOK) && (!gms || gms != sSky.gms)) {   // #295
+        fff_restoreSky();
+        memset(&sSky, 0, sizeof(sSky));
+    }
 
     if (wantAttr && attr && !sAttr.valid) fff_snapshotAttr(attr, localPlayer);
     if (cfg->fastRevive && gms && !sRev.valid) fff_snapshotRevive(gms);
+    if (cfg->fastFall && gms && !(sSky.minOK && sSky.maxOK)) fff_snapshotSky(gms);   // #295
     if (sAttr.valid) fff_healAttr();                    // #289
     if (cfg->fastRevive && sRev.valid) fff_healRevive();
+    if (cfg->fastFall && (sSky.minOK || sSky.maxOK)) fff_healSky();                   // #295
 
     // ---- per-group off-transitions restore immediately (one toggle
     // off must not leave its patch alive behind another feature).
@@ -781,7 +832,7 @@ void FFFeaturesTick(uint64_t localPlayer, uint64_t matchGame,
     snprintf(sStatus, sizeof(sStatus),
              "feat294 spd=%d fire=%d med=%d rev=%d nr=%d bits=0x%X "
              "attr=0x%llX gms=0x%llX | runOrig=%.2f relOrig=%.2f "
-             "spdOrig=%.1f ratioOrig=%.2f->%.2f trapOrig=%d->%d recoil=%s %s fi=%.2f->%.2f fall=%d/%.2f dmg=%.2f->%.2f sky=%.1f",
+             "spdOrig=%.1f ratioOrig=%.2f->%.2f trapOrig=%d->%d recoil=%s %s fi=%.2f->%.2f fall=%d/%.2f dmg=%.2f->%.2f sky=%.1f | cfg=nr%d ff%d fd%d fr%d fm%d",
              cfg->speedX2 && sAttr.valid ? 1 : 0,
              cfg->fastFire && sAttr.valid ? 1 : 0,
              cfg->fastMedkit && sAttr.valid ? 1 : 0,
@@ -800,7 +851,10 @@ void FFFeaturesTick(uint64_t localPlayer, uint64_t matchGame,
              (double)(sAttr.fallOK ? sAttr.fallScale : -1),
              (double)(sAttr.dmgOK ? sAttr.dmgAdd : -1),
              (double)(cfg->fastFire && sAttr.dmgOK ? fff_wantDmg() : -1),
-             (double)(sRev.skyMaxOK ? sRev.skyMax : -1));
+             (double)(sSky.maxOK ? sSky.max : -1),
+             cfg->noRecoil ? 1 : 0, cfg->fastFire ? 1 : 0,
+             cfg->fastFall ? 1 : 0, cfg->fastRevive ? 1 : 0,
+             cfg->fastMedkit ? 1 : 0);
 }
 
 NSString *FFFeaturesStatus(void) {

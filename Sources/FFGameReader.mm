@@ -6143,7 +6143,11 @@ static uint64_t sAimLockAddr = 0;
         nat < 0x100000000ULL || nat > 0x800000000ULL) return NO;
     static int sWriteMo293 = -1;
     static uint64_t sWriteEnt293 = 0;
-    if (ent != sWriteEnt293) { sWriteEnt293 = ent; sWriteMo293 = -1; }   // #294 recycled entity: re-resolve, never stale-list write
+    // #295 — keep the resolved candidate across entity switches: the
+    // offset (nat+mo) is class-level so it is identical for every entity.
+    // Resetting it to -1 on every switch forced a full 6-candidate
+    // re-resolve + a re-log on each alternating lp/enemy write → spam.
+    if (ent != sWriteEnt293) { sWriteEnt293 = ent; /* keep sWriteMo293 */ }
     int cand293[6] = {0x38, 0x40, 0x30, 0x48, 0x50, 0x28};
     int tries293 = (sWriteMo293 > 0) ? 1 : 6;
     for (int ci = -1; ci < tries293; ci++) {
@@ -6166,8 +6170,10 @@ static uint64_t sAimLockAddr = 0;
         FFVector3 now2 = [self readWorldPos:ent];
         float ex = now2.x - dest.x, ey = now2.y - dest.y, ez = now2.z - dest.z;
         if (sqrtf(ex * ex + ey * ey + ez * ez) < 1.0f) {
-            if (sWriteMo293 != mo) {
-                sWriteMo293 = mo;
+            if (sWriteMo293 != mo) sWriteMo293 = mo;
+            static BOOL sWriteLogged293 = NO;
+            if (!sWriteLogged293) {   // #295 log ONCE: layout is class-level, re-logging is noise
+                sWriteLogged293 = YES;
                 [self log:[NSString stringWithFormat:
                     @"ffWritePos layout nat+0x%X idx=%u verified", mo, index]];
             }
@@ -6240,11 +6246,13 @@ static uint64_t sAimLockAddr = 0;
         if (dd < bestD293) { bestD293 = dd; best293 = p; }
     }
     if (!best293 || bestD293 > 180.f) return;
-    // #294 — SAME-DISTANCE pull (user: displace the enemy, never
-    // change its distance to me): rotate the enemy's offset-from-eye
-    // toward the crosshair direction on the sphere around the eye.
-    // Aim up = enemy rises, aim down = enemy sinks, bearing follows
-    // the crosshair azimuth. Floor-clamped 4 m under its ground line.
+    // #295 — FIX: land the enemy EXACTLY on the crosshair ray (camera
+    // forward) at its CURRENT distance. The #294 spherical rotation
+    // double-counted the bearing (nx = xc + zc*tan(yawA) ≈ 2*xc) so the
+    // enemy landed ~2x off-angle ("đi đâu á"). _eyeFwd already points at
+    // the crosshair, so projecting onto it lands dead-center while
+    // preserving distance exactly. Aim up → enemy on the ray above, aim
+    // level → straight ahead, same distance as before the pull.
     FFVector3 eFeet294 = best293.worldPos;
     float ex294 = eFeet294.x - _camPos.x, ey294 = eFeet294.y - _camPos.y,
           ez294 = eFeet294.z - _camPos.z;
@@ -6253,31 +6261,10 @@ static uint64_t sAimLockAddr = 0;
     float fx = _eyeFwd[0], fy = _eyeFwd[1], fz = _eyeFwd[2];
     float fl = sqrtf(fx * fx + fy * fy + fz * fz);
     if (fl < 0.01f) return;
-    fx /= fl; fy /= fl; fz /= fl;
-    float rx = fz, rz = -fx;                       // right = up x f (reader convention)
-    float rl294 = sqrtf(rx * rx + rz * rz);
-    if (rl294 < 0.01f) return;                     // looking straight up/down
-    rx /= rl294; rz /= rl294;
-    float ry = 0.f;
-    float ux = fy * rz - fz * ry, uy = fz * rx - fx * rz, uz = fx * ry - fy * rx;  // u = f x r
-    float xc294 = ex294 * rx + ey294 * ry + ez294 * rz;
-    float yc294 = ex294 * ux + ey294 * uy + ez294 * uz;
-    float zc294 = ex294 * fx + ey294 * fy + ez294 * fz;
-    if (zc294 <= 0.f) return;                      // behind the crosshair plane
-    float pitchA294 = asinf(fy < -1.f ? -1.f : (fy > 1.f ? 1.f : fy));
-    float yawSin294 = fz * ex294 - fx * ez294;
-    float yawCos294 = fx * ex294 + fz * ez294;
-    float yawA294 = atan2f(yawSin294, yawCos294);
-    float nx294 = xc294 + zc294 * tanf(yawA294);
-    float ny294 = yc294 + zc294 * tanf(pitchA294);
-    float nz294 = zc294;
-    float nl294 = sqrtf(nx294 * nx294 + ny294 * ny294 + nz294 * nz294);
-    if (nl294 < 0.01f) return;
-    float sc294 = distE294 / nl294;                // distance preserved exactly
-    nx294 *= sc294; ny294 *= sc294; nz294 *= sc294;
-    FFVector3 dest293 = { _camPos.x + nx294 * rx + ny294 * ux + nz294 * fx,
-                          _camPos.y + nx294 * ry + ny294 * uy + nz294 * fy,
-                          _camPos.z + nx294 * rz + ny294 * uz + nz294 * fz };
+    fx /= fl; fy /= fl; fz /= fl;                  // normalize view forward
+    FFVector3 dest293 = { _camPos.x + fx * distE294,
+                          _camPos.y + fy * distE294,
+                          _camPos.z + fz * distE294 };
     float floorY294 = eFeet294.y - 4.f;
     if (dest293.y < floorY294) dest293.y = floorY294;
     if ([self ffWriteEntityWorldPos:best293.address pos:dest293]) {
