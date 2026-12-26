@@ -6127,6 +6127,8 @@ static uint64_t sAimLockAddr = 0;
 - (BOOL)ffWriteEntityWorldPos:(uint64_t)ent pos:(FFVector3)dest {
     if (!ent) return NO;
     if (!isfinite(dest.x) || !isfinite(dest.y) || !isfinite(dest.z)) return NO;
+    if (fabsf(dest.x) > 5000.f || fabsf(dest.z) > 5000.f ||
+        dest.y < -200.f || dest.y > 1000.f) return NO;   // #294 void-write guard
     FFMemory *mem = [FFMemory shared];
     uint64_t tr = 0;
     if (![mem read:ent + OFF_ENTITY_TRANSFORM to:&tr size:8] ||
@@ -6140,6 +6142,8 @@ static uint64_t sAimLockAddr = 0;
     if (![mem read:tr + OFF_MANAGED_CACHED_PTR to:&nat size:8] ||
         nat < 0x100000000ULL || nat > 0x800000000ULL) return NO;
     static int sWriteMo293 = -1;
+    static uint64_t sWriteEnt293 = 0;
+    if (ent != sWriteEnt293) { sWriteEnt293 = ent; sWriteMo293 = -1; }   // #294 recycled entity: re-resolve, never stale-list write
     int cand293[6] = {0x38, 0x40, 0x30, 0x48, 0x50, 0x28};
     int tries293 = (sWriteMo293 > 0) ? 1 : 6;
     for (int ci = -1; ci < tries293; ci++) {
@@ -6185,22 +6189,38 @@ static uint64_t sAimLockAddr = 0;
     if (!lp || !lp.address) return;
     static BOOL sUnder293 = NO;
     static FFVector3 sUnderHome293 = {0.f, 0.f, 0.f};
-    if (under) {
+    // #294 — SHALLOW độn thổ: 1.0 m under the surface line captured
+    // at enable (293 pinned an absolute y=-60: void falls + an
+    // absolute-home restore that crashed across respawn). Guards:
+    // entity-address keyed (a recycled entity drops the flag with NO
+    // write), rise-back is relative at the CURRENT xz.
+    static uint64_t sUnderEnt293 = 0;
+    if (under && lp.alive) {
+        if (sUnder293 && lp.address != sUnderEnt293) sUnder293 = NO;   // recycled: abandon silently
         FFVector3 cur = [self readWorldPos:lp.address];
-        if (!sUnder293) {
-            sUnderHome293 = cur; sUnder293 = YES;
+        if (!sUnder293 &&
+            isfinite(cur.x + cur.y + cur.z) &&
+            (cur.x != 0.f || cur.z != 0.f) && cur.y > -50.f) {
+            sUnderHome293 = cur; sUnderEnt293 = lp.address; sUnder293 = YES;
             [self log:[NSString stringWithFormat:
-                @"underground ON @ (%.1f,%.1f,%.1f) — pinning y=-60 (độn thổ)",
+                @"underground ON @ (%.1f,%.1f,%.1f) — sinking 1.0m (độn thổ nông)",
                 cur.x, cur.y, cur.z]];
         }
-        if (isfinite(cur.x) && (cur.x != 0.f || cur.z != 0.f)) {
-            FFVector3 dest = { cur.x, -60.f, cur.z };
+        if (sUnder293 && isfinite(cur.x) && (cur.x != 0.f || cur.z != 0.f)) {
+            FFVector3 dest = { cur.x, sUnderHome293.y - 1.0f, cur.z };
             [self ffWriteEntityWorldPos:lp.address pos:dest];
         }
     } else if (sUnder293) {
         sUnder293 = NO;
-        [self ffWriteEntityWorldPos:lp.address pos:sUnderHome293];
-        [self log:@"underground OFF — restored pre-dive position"];
+        if (lp.address == sUnderEnt293) {
+            FFVector3 cur = [self readWorldPos:lp.address];
+            if (isfinite(cur.x) && (cur.x != 0.f || cur.z != 0.f)) {
+                FFVector3 dest = { cur.x, sUnderHome293.y, cur.z };
+                [self ffWriteEntityWorldPos:lp.address pos:dest];
+            }
+        }
+        sUnderEnt293 = 0;
+        [self log:@"underground OFF — rose back to surface line"];
     }
     if (!pull || !players.count) return;
     int at293 = 0;
@@ -6220,22 +6240,55 @@ static uint64_t sAimLockAddr = 0;
         if (dd < bestD293) { bestD293 = dd; best293 = p; }
     }
     if (!best293 || bestD293 > 180.f) return;
+    // #294 — SAME-DISTANCE pull (user: displace the enemy, never
+    // change its distance to me): rotate the enemy's offset-from-eye
+    // toward the crosshair direction on the sphere around the eye.
+    // Aim up = enemy rises, aim down = enemy sinks, bearing follows
+    // the crosshair azimuth. Floor-clamped 4 m under its ground line.
+    FFVector3 eFeet294 = best293.worldPos;
+    float ex294 = eFeet294.x - _camPos.x, ey294 = eFeet294.y - _camPos.y,
+          ez294 = eFeet294.z - _camPos.z;
+    float distE294 = sqrtf(ex294 * ex294 + ey294 * ey294 + ez294 * ez294);
+    if (distE294 < 0.5f) return;
     float fx = _eyeFwd[0], fy = _eyeFwd[1], fz = _eyeFwd[2];
     float fl = sqrtf(fx * fx + fy * fy + fz * fz);
     if (fl < 0.01f) return;
     fx /= fl; fy /= fl; fz /= fl;
-    FFVector3 dest293 = { _camPos.x + fx * 3.0f,
-                          _camPos.y + fy * 3.0f,
-                          _camPos.z + fz * 3.0f };
+    float rx = fz, rz = -fx;                       // right = up x f (reader convention)
+    float rl294 = sqrtf(rx * rx + rz * rz);
+    if (rl294 < 0.01f) return;                     // looking straight up/down
+    rx /= rl294; rz /= rl294;
+    float ry = 0.f;
+    float ux = fy * rz - fz * ry, uy = fz * rx - fx * rz, uz = fx * ry - fy * rx;  // u = f x r
+    float xc294 = ex294 * rx + ey294 * ry + ez294 * rz;
+    float yc294 = ex294 * ux + ey294 * uy + ez294 * uz;
+    float zc294 = ex294 * fx + ey294 * fy + ez294 * fz;
+    if (zc294 <= 0.f) return;                      // behind the crosshair plane
+    float pitchA294 = asinf(fy < -1.f ? -1.f : (fy > 1.f ? 1.f : fy));
+    float yawSin294 = fz * ex294 - fx * ez294;
+    float yawCos294 = fx * ex294 + fz * ez294;
+    float yawA294 = atan2f(yawSin294, yawCos294);
+    float nx294 = xc294 + zc294 * tanf(yawA294);
+    float ny294 = yc294 + zc294 * tanf(pitchA294);
+    float nz294 = zc294;
+    float nl294 = sqrtf(nx294 * nx294 + ny294 * ny294 + nz294 * nz294);
+    if (nl294 < 0.01f) return;
+    float sc294 = distE294 / nl294;                // distance preserved exactly
+    nx294 *= sc294; ny294 *= sc294; nz294 *= sc294;
+    FFVector3 dest293 = { _camPos.x + nx294 * rx + ny294 * ux + nz294 * fx,
+                          _camPos.y + nx294 * ry + ny294 * uy + nz294 * fy,
+                          _camPos.z + nx294 * rz + ny294 * uz + nz294 * fz };
+    float floorY294 = eFeet294.y - 4.f;
+    if (dest293.y < floorY294) dest293.y = floorY294;
     if ([self ffWriteEntityWorldPos:best293.address pos:dest293]) {
         static CFAbsoluteTime sPullLog293 = 0;
         CFAbsoluteTime tP293 = CFAbsoluteTimeGetCurrent();
         if (tP293 - sPullLog293 > 3.0) {
             sPullLog293 = tP293;
             [self log:[NSString stringWithFormat:
-                @"pull: %@ -> (%.1f,%.1f,%.1f) (crosshair %.0fpx)",
+                @"pull: %@ -> (%.1f,%.1f,%.1f) (same-dist %.0fm, crosshair %.0fpx)",
                 best293.name.length ? best293.name : @"?",
-                dest293.x, dest293.y, dest293.z, (double)bestD293]];
+                dest293.x, dest293.y, dest293.z, (double)distE294, (double)bestD293]];
         }
     }
 }

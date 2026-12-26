@@ -43,6 +43,7 @@ typedef struct {
     uint8_t  shootNoReload, reloadNoConsume, infiniteHealer;
     BOOL     boolsOK;
     float    fallScale;   BOOL fallOK;   // #293 FallingSpeedUpScale snapshot
+    float    dmgAdd;      BOOL dmgOK;    // #294 DamageAdditionScale snapshot (FFEX fast-fire field @0x15C)
     FFRecoilField recoil[FF_MAX_RECOIL];
     int      recoilCount;
 } FFAttrSnap;
@@ -52,6 +53,8 @@ typedef struct {
     uint64_t gms;
     float    ratio;   BOOL ratioOK;
     int32_t  trapMs;  BOOL trapOK;
+    float    skyMin;  BOOL skyMinOK;   // #294 SkyDivingMinVSpeed
+    float    skyMax;  BOOL skyMaxOK;   // #294 SkyDivingMaxVSpeed
 } FFReviveSnap;
 
 static FFAttrSnap  sAttr;
@@ -60,8 +63,8 @@ static int sAppliedAttr = 0;       // group mask currently written into sAttr.ob
 static BOOL sAppliedRevive = NO;
 enum { G_SPEED = 1, G_FIRE = 2, G_MED = 4, G_NR = 8, G_FALL = 16 };   // #293 G_FALL
 
-static char sStatus[512] = "feat293: idle";
-static char sDiag[512] = "feat293 diag: unresolved (IL2CPP class lookup pending)";
+static char sStatus[512] = "feat294: idle";
+static char sDiag[512] = "feat294 diag: unresolved (IL2CPP class lookup pending)";
 static CFAbsoluteTime sLastTick = 0;
 
 // ---- runtime-resolved field offsets (hardcoded fallback from FFOffsets.h)
@@ -111,6 +114,8 @@ static FFNrObjSnap sFiObj;
 static float sFiOrig293 = -1.f;
 static uint32_t sOffFiRef293 = 0x270;   // dump: FireIntervalScaleBuffECA_AccumulateWithBounds @Attr+0x270
 static uint32_t sOffFall293 = OFF_ATTR_FALLING_SPEED_SCALE;   // 0x2C4 dump+header
+static uint32_t sOffDmg293 = 0x15C;    // #294 dump DamageAdditionScale (fallback)
+static uint32_t sOffSkyMin293 = 0x94C, sOffSkyMax293 = 0x950;   // #294 dump GameModeSetting SkyDiving VM speeds
 // #293 — impl-class identity by POINTER (the klass-name fn returns NULL
 // on device). Resolved in fff_resolveFields via FFClassByName.
 static uint64_t sKlassLGHP293 = 0, sKlassACC293[2] = {0, 0};
@@ -119,14 +124,55 @@ static char sNrObjDiag[256] = "nrObj=unresolved";
 static BOOL fff_ptr(uint64_t p);            // forward (defined with the rd/wr helpers below)
 static BOOL fff_rdRaw(uint64_t a, uint32_t *v);
 static BOOL fff_rd64(uint64_t a, uint64_t *v) { return [[FFMemory shared] read:a to:v size:8]; }
+// #294 — read the class NAME out of game memory (name ptr within the
+// first 0x38 bytes of Il2CppClass — the same scan readFireState uses
+// to validate UIBaseScene). FFClassByName is dead on this external-
+// reader build (293 log: every impl :?0x140CEAF10, pointers never
+// resolved), so pointer identity can never work here; the name can.
+static BOOL fff_klassNameIs(uint64_t klass, const char *want) {
+    if (!klass) return NO;
+    FFMemory *mem = [FFMemory shared];
+    size_t wl = strlen(want);
+    for (int off = 8; off <= 0x38; off += 8) {
+        uint64_t np = 0;
+        if (![mem read:klass + (uint64_t)off to:&np size:8]) continue;
+        if (np < 0x100000000ULL || np > 0x800000000ULL) continue;
+        char buf[48];
+        memset(buf, 0, sizeof(buf));
+        if (![mem read:np to:buf size:sizeof(buf) - 1]) continue;
+        if (strlen(buf) == wl && memcmp(buf, want, wl) == 0) return YES;
+    }
+    return NO;
+}
+
+static void fff_klassName(uint64_t klass, char *out, size_t outSz) {
+    out[0] = '\0';
+    if (!klass) return;
+    FFMemory *mem = [FFMemory shared];
+    for (int off = 8; off <= 0x38; off += 8) {
+        uint64_t np = 0;
+        if (![mem read:klass + (uint64_t)off to:&np size:8]) continue;
+        if (np < 0x100000000ULL || np > 0x800000000ULL) continue;
+        char buf[48];
+        memset(buf, 0, sizeof(buf));
+        if (![mem read:np to:buf size:sizeof(buf) - 1]) continue;
+        size_t bl = strlen(buf);
+        if (bl < 3 || bl > 40) continue;
+        BOOL pr = YES;
+        for (size_t i = 0; i < bl; i++)
+            if (buf[i] < 32 || buf[i] > 126) { pr = NO; break; }
+        if (!pr) continue;
+        snprintf(out, outSz, "%s", buf);
+        return;
+    }
+}
+
 static int fff_nrValueOffsForKlass(uint64_t klass, uint32_t *offs) {
-    // #293 — identify the impl by CLASS POINTER: p_il2cpp_class_get_name
-    // returns NULL on device ("nrObj=:?=1.000"), and guessing the
-    // accumulator layout for a small LGHP object writes past its end
-    // (heap-corruption suspect #1 for the fast-fire/no-recoil damage
-    // bug). Unknown impl = 0 offsets = diag only, NEVER written.
-    if (klass && klass == sKlassLGHP293) { offs[0] = 0x10; return 1; }
-    if (klass && (klass == sKlassACC293[0] || klass == sKlassACC293[1])) {
+    // #294 — impl identity by NAME read from memory (see above).
+    // Unknown impl = 0 offsets = diag only, NEVER written.
+    if (klass && fff_klassNameIs(klass, "LGHPMAKCEDJ")) { offs[0] = 0x10; return 1; }
+    if (klass && (fff_klassNameIs(klass, "JGANGHNCJEN") ||
+                  fff_klassNameIs(klass, "JHFGNHNJHLM"))) {
         // accumulator (OFHFFOHOAFE<ulong>): cached-value floats @0x18..0x28
         offs[0] = 0x18; offs[1] = 0x1C; offs[2] = 0x20; offs[3] = 0x24; offs[4] = 0x28;
         return 5;
@@ -162,9 +208,11 @@ static void fff_snapshotNrObjs(uint64_t attr) {
             else s->valid = NO;
         }
         float v0 = 0.f; memcpy(&v0, &s->raw[0], 4);
+        char kname294[48];
+        fff_klassName(klass, kname294, sizeof(kname294));   // #294 name read from memory
         if (used < sizeof(buf) - 40)
             used += (size_t)snprintf(buf + used, sizeof(buf) - used, "%s:%s=%.3f",
-                                     i ? " " : "", (klass == sKlassLGHP293 ? "LGHP" : ((klass == sKlassACC293[0] || klass == sKlassACC293[1]) ? "ACC" : (kn ? kn : "?"))), (double)v0);
+                                     i ? " " : "", kname294[0] ? kname294 : "?", (double)v0);
         if (used >= sizeof(buf) - 40) break;
     }
     snprintf(sNrObjDiag, sizeof(sNrObjDiag), "%s", buf);
@@ -353,6 +401,8 @@ static void fff_resolveFields(void) {
     if (gmsKlass) {
         if ((o = FFGetFieldOffset(gmsKlass, "RescueAssistTimeRatio")) != 0) { sOffRatio = o; srcRatio = YES; }
         if ((o = FFGetFieldOffset(gmsKlass, "TrapRescureTimeMS")) != 0) { sOffTrap = o; srcTrap = YES; }
+        if ((o = FFGetFieldOffset(gmsKlass, "SkyDivingMinVSpeed")) != 0) sOffSkyMin293 = o;   // #294
+        if ((o = FFGetFieldOffset(gmsKlass, "SkyDivingMaxVSpeed")) != 0) sOffSkyMax293 = o;   // #294
     }
 
     fff_discoverRecoil(attrKlass);
@@ -365,19 +415,18 @@ static void fff_resolveFields(void) {
         uint32_t o = FFGetFieldOffset(attrKlass, sNrRefName[i]);
         if (o) sOffNrRef[i] = o;
     }
-    // #293 — impl-class identity by pointer + fire-interval/fall refs
-    sKlassLGHP293 = (uint64_t)(uintptr_t)FFClassByName("LGHPMAKCEDJ");
-    sKlassACC293[0] = (uint64_t)(uintptr_t)FFClassByName("JGANGHNCJEN");
-    sKlassACC293[1] = (uint64_t)(uintptr_t)FFClassByName("JHFGNHNJHLM");
+    // #294 impl-class identity is by NAME read from memory (fff_klassNameIs) — FFClassByName is dead externally.
     {
         uint32_t o = FFGetFieldOffset(attrKlass, "FireIntervalScaleBuffECA_AccumulateWithBounds");
         if (o) sOffFiRef293 = o;
         o = FFGetFieldOffset(attrKlass, "FallingSpeedUpScale");
         if (o) sOffFall293 = o;
+        o = FFGetFieldOffset(attrKlass, "DamageAdditionScale");   // #294
+        if (o) sOffDmg293 = o;
     }
     fff_scanRecoilClasses();   // #289
     snprintf(sDiag, sizeof(sDiag),
-             "feat293 diag: run=0x%X(%s) reload=0x%X(%s) shootNR=0x%X(%s) "
+             "feat294 diag: run=0x%X(%s) reload=0x%X(%s) shootNR=0x%X(%s) "
              "consume=0x%X heal=0x%X(%s) playerSpeed=0x%X(%s) "
              "ratio=0x%X(%s) trapMS=0x%X(%s) | recoilFields=[%s] nrRefs=0x%X/0x%X/0x%X/0x%X",
              sOffRun, srcRun ? "name" : "hard", sOffReload, srcRel ? "name" : "hard",
@@ -407,6 +456,9 @@ static void fff_snapshotAttr(uint64_t attr, uint64_t player) {
     }
     if (fff_rdF(attr + sOffFall293, &v) && fff_saneF(v, 0.01f, 100.f)) {
         sAttr.fallScale = v; sAttr.fallOK = YES;   // #293
+    }
+    if (fff_rdF(attr + sOffDmg293, &v) && isfinite(v) && v > -1.f && v < 10.f) {
+        sAttr.dmgAdd = v; sAttr.dmgOK = YES;   // #294 (0 is a legit additive origin)
     }
     if (player && fff_rdF(player + sOffPlayerSpeed, &v) && fff_saneF(v, 0.05f, 40.f)) {   // #289 was 0.5f — legit slow-base Speed read invalid forever (spdOrig=-1)
         sAttr.playerSpeed = v; sAttr.speedOK = YES;
@@ -446,6 +498,12 @@ static void fff_snapshotRevive(uint64_t gms) {
     if ([[FFMemory shared] read:gms + sOffTrap to:&ms size:4] && ms > 0 && ms < 3600000) {
         sRev.trapMs = ms; sRev.trapOK = YES;
     }
+    if (fff_rdF(gms + sOffSkyMin293, &v) && fff_saneF(v, 0.01f, 200.f)) {   // #294
+        sRev.skyMin = v; sRev.skyMinOK = YES;
+    }
+    if (fff_rdF(gms + sOffSkyMax293, &v) && fff_saneF(v, 0.01f, 300.f)) {   // #294
+        sRev.skyMax = v; sRev.skyMaxOK = YES;
+    }
 }
 
 // ---- per-group restores (to the SNAPSHOT objects, never the live ones)
@@ -459,6 +517,7 @@ static void fff_restoreFire(void) {
         fff_wrB(sAttr.obj + sOffConsume, sAttr.reloadNoConsume);
     }
     if (sAttr.reloadOK)  fff_wrF(sAttr.obj + sOffReload, sAttr.reloadScale);
+    if (sAttr.dmgOK)     fff_wrF(sAttr.obj + sOffDmg293, sAttr.dmgAdd);   // #294
     // #293 — interval object exact-raw restore
     if (sFiObj.valid && fff_ptr(sFiObj.obj)) {
         for (int j = 0; j < sFiObj.nOff; j++)
@@ -492,6 +551,12 @@ static float fff_wantReload(void) {
     if (want < sAttr.reloadScale) want = sAttr.reloadScale;
     return want;
 }
+// #294 — FFEX fast-fire semantics: DamageAdditionScale x3 (flat 3.0 in
+// FFEX when the origin isn't a sane ~1.0 scale).
+static float fff_wantDmg(void) {
+    if (!sAttr.dmgOK) return -1.f;
+    return (sAttr.dmgAdd >= 0.5f && sAttr.dmgAdd <= 2.f) ? sAttr.dmgAdd * 3.f : 3.f;
+}
 static float fff_wantRatio(void) {
     if (!sRev.ratioOK) return 0.f;
     float want = sRev.ratio * 0.1f;            // #293 was x0.25 — stronger revive
@@ -524,7 +589,11 @@ static int fff_applyFire(void) {
     int bits = 0;
     if (fff_wrB(sAttr.obj + sOffShoot, 1))   bits |= 4;
     if (fff_wrB(sAttr.obj + sOffConsume, 1)) bits |= 8;
-    if (sAttr.reloadOK && fff_wrF(sAttr.obj + sOffReload, fff_wantReload())) bits |= 16;
+    // #294 — DamageAdditionScale x3 (the FFEX fast-fire field @0x15C).
+    // The reload-scale write is REMOVED from this group: shots landing
+    // in the reload-state flicker was the damage-bug suspect; the
+    // interval object below carries the rate instead.
+    if (sAttr.dmgOK && fff_wrF(sAttr.obj + sOffDmg293, fff_wantDmg())) bits |= 2048;
     // #293 — fire-interval scale object (Attr+0x270, JGANGHNCJEN): cached
     // value 0.40 = ~2.5x rate through the game's OWN buff path; the
     // damage path is untouched (reload-scale-only was the damage-bug
@@ -540,13 +609,27 @@ static int fff_applyMed(void) {
 }
 // #293 — fast parachute/fall: FallingSpeedUpScale x4 (snapshot-relative).
 static int fff_applyFall(void) {
-    if (!sAttr.fallOK) return 0;
-    float want = sAttr.fallScale * 4.f;
-    if (want > 30.f) want = 30.f;
-    return fff_wrF(sAttr.obj + sOffFall293, want) ? 1024 : 0;
+    // #294 — FallingSpeedUpScale x4 AND the GMS skydiving band x3: the
+    // Attr scale alone showed no effect in the air; the parachute
+    // state machine targets the GMS band velocities.
+    int bits = 0;
+    if (sAttr.fallOK) {
+        float want = sAttr.fallScale * 4.f;
+        if (want > 30.f) want = 30.f;
+        if (fff_wrF(sAttr.obj + sOffFall293, want)) bits |= 1024;
+    }
+    if (sRev.valid) {
+        if (sRev.skyMinOK && fff_wrF(sRev.gms + sOffSkyMin293, sRev.skyMin * 3.f)) bits |= 1024;
+        if (sRev.skyMaxOK && fff_wrF(sRev.gms + sOffSkyMax293, sRev.skyMax * 3.f)) bits |= 1024;
+    }
+    return bits;
 }
 static void fff_restoreFall(void) {
     if (sAttr.fallOK) fff_wrF(sAttr.obj + sOffFall293, sAttr.fallScale);
+    if (sRev.valid) {   // #294
+        if (sRev.skyMinOK) fff_wrF(sRev.gms + sOffSkyMin293, sRev.skyMin);
+        if (sRev.skyMaxOK) fff_wrF(sRev.gms + sOffSkyMax293, sRev.skyMax);
+    }
 }
 static int fff_applyRecoil(void) {
     // #292 — zero the scatter-scale VALUE inside each referenced scale
@@ -558,8 +641,9 @@ static int fff_applyRecoil(void) {
     for (int i = 0; i < FF_NR_OBJS; i++) {
         FFNrObjSnap *s = &sNrObj[i];
         if (!s->valid || !fff_ptr(s->obj)) continue;
-        for (int j = 0; j < s->nOff; j++)
-            if (fff_wrRaw(s->obj + s->off[j], 0)) bits |= 256;
+        // #294 — write ONLY the cached-value float (off[0]): zeroing
+        // all five accumulator floats also nuked its bounds fields.
+        if (s->nOff > 0 && fff_wrRaw(s->obj + s->off[0], 0)) bits |= 256;
     }
     return bits;
 }
@@ -621,7 +705,7 @@ void FFFeaturesReset(void) {
     sAppliedAttr = 0;
     sAppliedRevive = NO;
     sLastTick = 0;
-    snprintf(sStatus, sizeof(sStatus), "feat293: reset (match change)");
+    snprintf(sStatus, sizeof(sStatus), "feat294: reset (match change)");
 }
 
 void FFFeaturesRestoreAll(void) {
@@ -695,9 +779,9 @@ void FFFeaturesTick(uint64_t localPlayer, uint64_t matchGame,
     // ---- status (orig->want proves the semantics on the device log)
     const char *nrName = (bits & 256) ? "ON" : "NONE";   // #292 was targets[0] name — NONE forever (pointer fields)
     snprintf(sStatus, sizeof(sStatus),
-             "feat293 spd=%d fire=%d med=%d rev=%d nr=%d bits=0x%X "
-             "attr=0x%llX gms=0x%llX | runOrig=%.2f relOrig=%.2f->%.1f "
-             "spdOrig=%.1f ratioOrig=%.2f->%.2f trapOrig=%d->%d recoil=%s %s fi=%.2f->%.2f fall=%d/%.2f",
+             "feat294 spd=%d fire=%d med=%d rev=%d nr=%d bits=0x%X "
+             "attr=0x%llX gms=0x%llX | runOrig=%.2f relOrig=%.2f "
+             "spdOrig=%.1f ratioOrig=%.2f->%.2f trapOrig=%d->%d recoil=%s %s fi=%.2f->%.2f fall=%d/%.2f dmg=%.2f->%.2f sky=%.1f",
              cfg->speedX2 && sAttr.valid ? 1 : 0,
              cfg->fastFire && sAttr.valid ? 1 : 0,
              cfg->fastMedkit && sAttr.valid ? 1 : 0,
@@ -706,14 +790,17 @@ void FFFeaturesTick(uint64_t localPlayer, uint64_t matchGame,
              bits,
              (unsigned long long)attr, (unsigned long long)gms,
              sAttr.runOK ? sAttr.runScale : -1.f,
-             sAttr.reloadOK ? sAttr.reloadScale : -1.f, fff_wantReload(),
+             sAttr.reloadOK ? sAttr.reloadScale : -1.f,
              sAttr.speedOK ? sAttr.playerSpeed : -1.f,
              sRev.ratioOK ? sRev.ratio : -1.f, fff_wantRatio(),
              sRev.trapOK ? sRev.trapMs : -1, fff_wantTrap(),
              nrName, sNrObjDiag,
              (double)sFiOrig293, (double)((cfg->fastFire && sFiObj.valid) ? 0.4 : -1),
              cfg->fastFall && sAttr.valid ? 1 : 0,
-             (double)(sAttr.fallOK ? sAttr.fallScale : -1));
+             (double)(sAttr.fallOK ? sAttr.fallScale : -1),
+             (double)(sAttr.dmgOK ? sAttr.dmgAdd : -1),
+             (double)(cfg->fastFire && sAttr.dmgOK ? fff_wantDmg() : -1),
+             (double)(sRev.skyMaxOK ? sRev.skyMax : -1));
 }
 
 NSString *FFFeaturesStatus(void) {

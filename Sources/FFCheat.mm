@@ -277,7 +277,7 @@ static CFAbsoluteTime sAimCandAt287 = 0;
                     }
                 }
                 if (hFeat && !anyFeat && sFeatWasAny)
-                    hFeat(@"feat293: all misc features off — snapshot originals restored");
+                    hFeat(@"feat294: all misc features off — snapshot originals restored");
                 sFeatWasAny = anyFeat;
             }
 

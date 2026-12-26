@@ -2031,3 +2031,47 @@ Watch on device: bật đủ Misc (log 292 nr=0/fire=0 là đang tắt) —
 ESP qua chuyển cảnh không blank hàng loạt kèm dòng
 `VP: mass sentinel/oob spike — forcing re-probe`; silent: tâm đứng
 yên mà đạn vào đầu; underground/pull có dòng log xác nhận ghi được.
+
+## Build 294 (2026-12-26) — pull giữ khoảng cách, độn thổ nông chống crash, nhảy dù qua GMS band, damage đúng nghĩa FFEX, recoil nhận diện class bằng tên đọc từ bộ nhớ
+
+User (293 log + fix list): pull chỉ dời địch chứ không đổi khoảng
+cách; nhảy dù nhanh vô tác dụng; độn thổ chỉ cần nông 1 chút và crash
+khi tắt; dame của no recoil + fast fire vẫn lỗi; clone fork FFEX
+(mkiw1464-debug/hshshhzhzhzbz) xem cơ chế silent aim.
+
+- **Pull Enemy**: thay điểm cố định 3 m trước mắt bằng phép quay cầu
+  quanh mắt: offset địch được xoay theo pitch/yaw của tâm trên cùng
+  một bán kính — khoảng cách giữ nguyên chính xác, ngắm lên địch lên
+  cao, ngắm xuống địch chìm (sàn: không quá 4 m dưới đường đất của nó).
+- **Nhảy dù nhanh**: `FallingSpeedUpScale` một mình không có tác dụng
+  trong trạng thái dù. Thêm dải tốc độ skydiving của GameModeSetting
+  (`SkyDivingMin/MaxVSpeed` @GMS+0x94C/0x950 theo dump) ×3, snapshot/
+  restore cùng nhóm. Diag `sky=<MaxVSpeed gốc>`.
+- **Độn thổ**: nông 1.0 m dưới đường bề mặt lúc bật (thay y=-60 tuyệt
+  đối); guard theo địa chỉ entity (địch chết/respawn = bỏ cờ, không
+  ghi nữa); tắt thì trồi lên theo chiều cao bề mặt tại xz hiện tại —
+  hết crash kiểu rơi xuống void / ghi lên entity đã tái sinh. Cache
+  layout trong ffWritePos cũng khóa theo entity + chặn ghi ra void.
+- **Damage**: fork FFEX chứng minh "Fast Fire" của họ ghi thẳng
+  `DamageAdditionScale` @Attr+0x15C = 3.0 — đó là trường dame mà
+  fast fire của mình trước giờ không đụng tới. Nay Fast Fire gồm:
+  DamageAdditionScale ×3 (snapshot-relative) + fire-interval object
+  0.40 + 2 bool cũ, và **bỏ hẳn ghi reload-scale** (flicker trạng
+  thái reload = nghi phạm làm hụt dame). Diag `dmg=orig->want`.
+- **No Recoil**: FFClassByName chết trên bản external reader (log
+  293: cả 4 impl đều `:?0x140CEAF10`) ⇒ đọc TÊN class thẳng từ bộ nhớ
+  game (name-ptr trong 0x38 byte đầu Il2CppClass — đúng cách
+  readFireState validate UIBaseScene) rồi mới khớp LGHP/ACC; apply
+  chỉ ghi float giá trị đã cache (off[0]) thay vì zero cả 5 float
+  (trước đây vô tình zero luôn các field cận của accumulator).
+- **Silent aim**: fork FFEX tải về cho thấy silent của họ chỉ là
+  "tìm thấy target rồi KHÔNG di chuyển aim" (stub, không có code
+  chuyển hướng đạn lúc bắn trong fork) — cùng ý tưởng với bản
+  raw-quat save/restore của mình ở 293. Giữ nguyên, test trên máy
+  là chốt.
+
+Watch on device: bật Fast Fire + No Recoil + Fast Parachute —
+`feat294 ... recoil=ON nrObj=JGANGHNCJEN=1.000... fi=1.00->0.40
+dmg=1.00->3.00 sky=...`; nhảy dù thấy nhanh hơn rõ rệt; pull địch
+dời lên/xuống theo tâm mà khoảng cách không đổi; độn thổ nông và
+tắt không crash.
