@@ -59,8 +59,8 @@ static int sAppliedAttr = 0;       // group mask currently written into sAttr.ob
 static BOOL sAppliedRevive = NO;
 enum { G_SPEED = 1, G_FIRE = 2, G_MED = 4, G_NR = 8 };
 
-static char sStatus[512] = "feat290: idle";
-static char sDiag[512] = "feat290 diag: unresolved (IL2CPP class lookup pending)";
+static char sStatus[512] = "feat291: idle";
+static char sDiag[512] = "feat291 diag: unresolved (IL2CPP class lookup pending)";
 static CFAbsoluteTime sLastTick = 0;
 
 // ---- runtime-resolved field offsets (hardcoded fallback from FFOffsets.h)
@@ -247,7 +247,7 @@ static void fff_resolveFields(void) {
     fff_discoverRecoil(attrKlass);
     fff_scanRecoilClasses();   // #289
     snprintf(sDiag, sizeof(sDiag),
-             "feat290 diag: run=0x%X(%s) reload=0x%X(%s) shootNR=0x%X(%s) "
+             "feat291 diag: run=0x%X(%s) reload=0x%X(%s) shootNR=0x%X(%s) "
              "consume=0x%X heal=0x%X(%s) playerSpeed=0x%X(%s) "
              "ratio=0x%X(%s) trapMS=0x%X(%s) | recoilFields=[%s] recoilTargets=%d",
              sOffRun, srcRun ? "name" : "hard", sOffReload, srcRel ? "name" : "hard",
@@ -450,7 +450,7 @@ void FFFeaturesReset(void) {
     sAppliedAttr = 0;
     sAppliedRevive = NO;
     sLastTick = 0;
-    snprintf(sStatus, sizeof(sStatus), "feat290: reset (match change)");
+    snprintf(sStatus, sizeof(sStatus), "feat291: reset (match change)");
 }
 
 void FFFeaturesRestoreAll(void) {
@@ -520,7 +520,7 @@ void FFFeaturesTick(uint64_t localPlayer, uint64_t matchGame,
     // ---- status (orig->want proves the semantics on the device log)
     const char *nrName = sNrTargetCount ? sNrTargets[0].name : "NONE";
     snprintf(sStatus, sizeof(sStatus),
-             "feat290 spd=%d fire=%d med=%d rev=%d nr=%d bits=0x%X "
+             "feat291 spd=%d fire=%d med=%d rev=%d nr=%d bits=0x%X "
              "attr=0x%llX gms=0x%llX | runOrig=%.2f relOrig=%.2f->%.1f "
              "spdOrig=%.1f ratioOrig=%.2f->%.2f trapOrig=%d->%d recoil=%s",
              cfg->speedX2 && sAttr.valid ? 1 : 0,

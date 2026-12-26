@@ -276,7 +276,7 @@ static CFAbsoluteTime sAimCandAt287 = 0;
                     }
                 }
                 if (hFeat && !anyFeat && sFeatWasAny)
-                    hFeat(@"feat290: all misc features off — snapshot originals restored");
+                    hFeat(@"feat291: all misc features off — snapshot originals restored");
                 sFeatWasAny = anyFeat;
             }
 
@@ -2918,36 +2918,37 @@ static FFMeasSlot *sMeasFind(uint64_t ent) {
                                     sTrkVel[2] * sTrkVel[2]);
                 if (ts287 > tgtSpd287) tgtSpd287 = ts287;
             }
-            // #290 — STREAM-RATE TRACKING (user: "tốc độ move tâm vô head pos bằng
-            // tốc độ mã nguồn đọc pos head"): the EMA-velocity gate misses
-            // slow-but-real motion (deadbanded bone vel / lagging feet EMA),
-            // so the #281 pin froze the crosshair inside the snap zone while
-            // fresh samples kept arriving — lag, then a jump at the 1.5x
-            // exit. Instead: a THIS-tick freshly measured head (any rung
-            // except held/none) that MOVED from the last commanded sample
-            // IS moving now — glide this tick regardless of the EMA.
-            // Baseline re-anchors on move / body change / 0.1 s so slow
-            // motion accumulates past the 1 cm noise floor quickly.
-            BOOL headFresh290 = (sTrkSrc != 0 && sTrkSrc != 8);
+            // #291 — STREAM-RATE TRACKING, FIXED SIGNAL (supersedes #290).
+            // #290 gated on sTrkSrc ("fresh this tick"), but that flag is
+            // written by the refresh pump for the LAST body it processed —
+            // usually NOT the locked one — so headFresh290 was false on
+            // most locked ticks and the write-through never engaged (290
+            // device log: still 60-75% still-ticks, "vẫn dật dật").
+            // Correct signal, per locked body: the aim point stream itself.
+            // tgt is this tick's picked measured head for `best` (fresh
+            // rung, tracker, or #278 translated cache). If it displaced
+            // >2.5 cm from the baseline sample (accumulating over <=0.1 s,
+            // so slow strafes count too), the point just moved — moving
+            // NOW: glide/write-through this tick. Static point: the #281
+            // pin stands untouched. Baseline re-anchors on move, body
+            // change, or 0.1 s age.
             static FFVector3 sLastSamp290 = {0.f, 0.f, 0.f};
             static uint64_t sLastSampAddr290 = 0;
             static CFAbsoluteTime sLastSampAt290 = 0;
             sampleMoved290 = NO;
-            if (headFresh290) {
-                BOOL sameBody290 = (sLastSampAddr290 == best.address && sLastSampAt290 > 0);
-                if (sameBody290) {
+            {
+                BOOL sameBody291 = (sLastSampAddr290 == best.address && sLastSampAt290 > 0);
+                if (sameBody291) {
                     float sdx290 = tgt.x - sLastSamp290.x;
                     float sdy290 = tgt.y - sLastSamp290.y;
                     float sdz290 = tgt.z - sLastSamp290.z;
-                    sampleMoved290 = (sqrtf(sdx290*sdx290 + sdy290*sdy290 + sdz290*sdz290) > 0.01f);
+                    sampleMoved290 = (sqrtf(sdx290*sdx290 + sdy290*sdy290 + sdz290*sdz290) > 0.025f);
                 }
-                if (sampleMoved290 || !sameBody290 || (nowT - sLastSampAt290) > 0.10) {
+                if (sampleMoved290 || !sameBody291 || (nowT - sLastSampAt290) > 0.10) {
                     sLastSamp290 = tgt; sLastSampAddr290 = best.address; sLastSampAt290 = nowT;
                 }
-            } else {
-                sLastSampAt290 = 0;   // held tick: re-baseline on the next fresh sample
             }
-            tgtMoving287 = (tgtSpd287 > (sTrkHave ? 0.15f : 0.30f)) || sampleMoved290;
+            tgtMoving287 = (tgtSpd287 > 0.20f) || sampleMoved290;   // #291 flat gate (sTrkHave is pump-global too)
             BOOL inSnap278;
             if (sPinned281) {
                 inSnap278 = residPx281 <= snapPx278 * 1.5f;   // exit hysteresis

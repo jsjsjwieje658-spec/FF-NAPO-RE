@@ -1918,3 +1918,25 @@ Fixes (all in the deep steer block, FFCheat.mm):
 Diag prefix feat289 -> feat290. Watch on device: aimView still-fraction
 collapses on moving targets, turn/tick rises to stream rate, res stays
 near 0 without the snap-exit jumps; static targets unchanged (pinned).
+
+## Build 291 (2026-12-26) — the #290 stream signal was wired to the wrong body
+
+User (290 device log): "aim vẫn dật dật khi cố bắt kịp đầu địch". aimView
+still-ticks still 60-75% while targets moved 2-4 m/s, so the #290
+write-through was not engaging. Root cause found by inspection:
+`headFresh290` tested `sTrkSrc`, which the refresh pump writes for the
+LAST body it processed in its candidate loop — usually not the locked
+`best`. On most locked ticks it read held(8) → sampleMoved stayed NO →
+pin/identical-skip kept swallowing steps. Same flaw in the
+`sTrkHave ? 0.15 : 0.30` gate choice.
+Fix: classify motion from the locked body's own aim-point stream.
+`tgt` at that point is this tick's picked measured head for `best`
+(fresh rung / tracker / #278 translated cache); if it displaced >2.5 cm
+from the baseline sample (baseline re-anchors on move, body change, or
+0.1 s so slow strafes accumulate past the noise floor) the head moved
+NOW → moving (glide + write-through + slew boost + identical-skip
+bypass, all #290 machinery unchanged). EMA gate flattened to 0.20 m/s.
+Static aim points keep the exact #281 pin. Diag feat290 -> feat291.
+Watch on device: aimView still-fraction on moving targets should
+collapse; turn/tick tracks the target's real angular speed smoothly
+instead of freeze-then-jump.
