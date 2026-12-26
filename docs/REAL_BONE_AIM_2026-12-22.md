@@ -1940,3 +1940,47 @@ Static aim points keep the exact #281 pin. Diag feat290 -> feat291.
 Watch on device: aimView still-fraction on moving targets should
 collapse; turn/tick tracks the target's real angular speed smoothly
 instead of freeze-then-jump.
+
+## Build 292 (2026-12-26) — ESP blank/flicker + head flash on jump + No Recoil (dump-verified)
+
+User (291 device log): ESP lúc đóng băng/lúc mất hẳn rồi hiện lại; head
+pos nhấp nháy khi địch nhảy, không theo kịp tốc độ; No Recoil không
+hoạt động (`recoil=NONE` mọi dòng feat291, không có dòng recoilClasses).
+
+(1) ESP blank bursts (`why=2 oob=13/14 grace=0` xen kẽ `boxes=5-7`):
+overlay phân loại "genuine exit" bằng `vpOK && !vpStale` — nhưng cửa
+sổ junk-HOLD 0.60 s giữ `_vpStale=NO` trong khi `_vpCur` vẫn là ma trận
+trước camera-swap ⇒ mọi địch sentinel "sau lưng" ⇒ instant-clear toàn
+bộ (flicker). Thêm: nhánh read-fail trong beginFrameVP return sớm mà
+không bao giờ set stale ⇒ ma trận đóng băng sống mãi; `pivot jumped
+>5m` không hết hạn hold. Fix: gate mới `vpFresh292` (ma trận được
+accept <0.20 s) cho instant-clear; dead-slot read-fail stamp stale sau
+0.60 s; frozen-detector 2.0 s/2 m → 0.6 s/1 m; pivot jump >5 m hết hạn
+hold ngay. Trong hold/frozen/stale, latch grace 1.6 s giữ box; ma trận
+sống thật vẫn vanish tức thì khi địch ra khỏi khung.
+
+(2) Head pos nhấp nháy khi nhảy / chậm tốc độ: `lastHead` là điểm tuyệt
+đối lúc đo; địch chạy/nhảy rời cột của nó trong ~0.1 s ⇒ gate lệch cột
+của dot loại điểm ⇒ chớp tắt giữa các lần đo. Thêm `ffHeadDotFor`:
+plant offset ĐÃ ĐO (head−feet) lên feet hiện tại (cùng định danh rigid
+#278) cho box-top + dot; aim giữ nguyên `ffLastHeadFor` (#250). Credit
+ring cho head "foreign" thêm ffTrkLateMatch theo lịch sử feet (291:
+foreign=7386 credited=139 — read trễ của mover/jumper không bao giờ
+khớp cột hiện tại).
+
+(3) No Recoil: dump.cs (83 MB, mới giải nén) chứng minh
+`BuffWeaponScatterScale` @Attr+0x118 (+0x120/0x128/0x130) là interface
+REFERENCE (ODCGOPGCDFF), không phải float. Code cũ ghi 4-byte zero vào
+nửa thấp của pointer — snapshot sanity từ chối ⇒ `recoil=NONE` mãi
+(may mắn là không hỏng pointer). Fix: drive giá trị BÊN TRONG object
+được trỏ — LGHPMAKCEDJ float@0x10; accumulator JGANGHNCJEN/JHFGNHNJHLM
+floats@0x18..0x28 — snapshot/restore raw nguyên vẹn, tick ghi lại mỗi
+0.5 s, diag `nrObj=Klass=value` trong dòng feat292 (đắt giá trị thật
+trước khi zero). Offset ref resolve theo tên từ PlayerAttributes với
+fallback dump 0x118/0x120/0x128/0x130.
+
+Watch on device: ESP qua scope-swap/pivot không còn blank hàng loạt
+(grace>0 thay vì oob khi chuyển cảnh; oob tức thì chỉ còn khi ma trận
+sống và địch thật sự ra khung), head dot bám địch nhảy/chạy liên tục,
+feat292 hiện `recoil=ON nrObj=...` và tâm bắn không còn tản khi bật
+No Recoil.

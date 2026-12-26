@@ -2685,6 +2685,28 @@ static BOOL FFVPish(const float *m) {
     //     hip matrix (boxes frozen/misaligned) for the whole ADS ramp.
     CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
 
+    // #292 — CAMERA PIVOT JUMP (>5 m between frames = teleport /
+    // respawn / camera swap): the held matrix belongs to the OLD
+    // camera. Expire the 0.60 s hold immediately so we never keep
+    // projecting through the pre-jump matrix (291: mass why=2 blanks
+    // right after `pivot jumped >5m` steer-holds).
+    {
+        static float sPrevCam292[3] = {0.f, 0.f, 0.f};
+        static BOOL sHasPrev292 = NO;
+        if (sHasPrev292 && _vpOK && _vpGoodAt > 0) {
+            float jx = _camPos.x - sPrevCam292[0];
+            float jy = _camPos.y - sPrevCam292[1];
+            float jz = _camPos.z - sPrevCam292[2];
+            if (jx * jx + jy * jy + jz * jz > 25.f) {
+                _vpGoodAt = 0;              // hold expired: junk -> stale now
+                _vpStale = YES;
+                if (_vpStaleAt == 0) _vpStaleAt = now;
+            }
+        }
+        sPrevCam292[0] = _camPos.x; sPrevCam292[1] = _camPos.y; sPrevCam292[2] = _camPos.z;
+        sHasPrev292 = (fabsf(_camPos.x) > 0.01f || fabsf(_camPos.z) > 0.01f);
+    }
+
     // #139: crouch-aware eye height for the center check + lookAt. Read the
     // local player's ACTUAL head bone transform (crouch lowers it) so the
     // projected head stays centred instead of drifting off-screen ("ngồi bị
@@ -2868,6 +2890,15 @@ static BOOL FFVPish(const float *m) {
         if (_adsZ > 1.004f) _adsZ += (holdZ - _adsZ) * 0.22f;
         else _adsZ = 1.f;
         if (fabsf(_adsZ - 1.f) < 0.004f && holdZ <= 1.02f) _adsZ = 1.f;
+        // #292 — a DEAD slot must not project its frozen matrix
+        // forever: this early return used to leave _vpStale=NO with a
+        // stale _vpCur while reads kept failing (boxes frozen, then
+        // mass behind-camera sentinels). After 0.60 s without a good
+        // matrix the frame is stale and w2sX falls back to pose.
+        if (_vpGoodAt > 0 && now - _vpGoodAt > 0.60f) {
+            _vpStale = YES;
+            if (_vpStaleAt == 0) _vpStaleAt = now;
+        }
         return;
     }
     // ---- focal tracking ----
@@ -3060,20 +3091,20 @@ static BOOL FFVPish(const float *m) {
             sVPLB285[0] = _localPos[0];
             sVPLB285[1] = _localPos[1];
             sVPLB285[2] = _localPos[2];
-        } else if (sVPChangedAt285 > 0 && (now - sVPChangedAt285) > 2.0) {
+        } else if (sVPChangedAt285 > 0 && (now - sVPChangedAt285) > 0.6 /* #292 was 2.0: two seconds of frozen-matrix projection = the 291 freeze */) {
             float ldxF = _localPos[0] - sVPLB285[0],
                   ldyF = _localPos[1] - sVPLB285[1],
                   ldzF = _localPos[2] - sVPLB285[2];
             BOOL bodyMoved285 =
                 (_localPos[0] == _localPos[0] && _localPos[1] == _localPos[1] &&
                  _localPos[2] == _localPos[2]) &&
-                (sqrtf(ldxF*ldxF + ldyF*ldyF + ldzF*ldzF) > 2.0f);
+                (sqrtf(ldxF*ldxF + ldyF*ldyF + ldzF*ldzF) > 1.0f);
             if (bodyMoved285) {
                 vpFrozen285 = YES;
                 static CFAbsoluteTime sFrzLog285 = 0;
                 if (now - sFrzLog285 > 5.0) {
                     sFrzLog285 = now;
-                    [self log:@"VP matrix frozen >2 s while the body moved "
+                    [self log:@"VP matrix frozen >0.6 s while the body moved "
                               @"— treating as stale, re-probing"];
                 }
             }
@@ -6023,6 +6054,53 @@ static uint64_t sAimLockAddr = 0;
     return NO;
 }
 
+// #292 — HEAD FOR THE BOX/DOT, PLANTED ON THE LIVE FEET. The stored
+// lastHead is an ABSOLUTE point from measure time; a sprinting or
+// jumping body walks away from it within ~0.1 s, so the overlay's
+// column gate rejected the point and the dot flashed on/off ("head
+// pos nhấp nháy khi địch nhảy / không theo kịp tốc độ địch"). The
+// MEASURED offset (head-feet, latched by ffTrkLatch) re-anchored on
+// the live feet read is the same rigid-body identity rung 8 (#278)
+// uses for the aim cache: real measured entries only, composed at
+// read time — the dot then tracks the body between measurements
+// instead of expiring with the frozen coordinate. Aim paths keep
+// ffLastHeadFor (raw coordinate as-is, #250 untouched).
+- (BOOL)ffHeadDotFor:(uint64_t)addr feetNow:(FFVector3)feet
+                head:(FFVector3 *)out ageS:(float *)age {
+    if (!addr) return NO;
+    for (int i = 0; i < FF_TRK_SLOTS; i++) {
+        if (sTrk[i].ent != addr) continue;
+        if (sTrk[i].lastSrc == 0) return NO;
+        if (out) {
+            if (sTrk[i].offOK && isfinite(feet.x) && isfinite(feet.y) &&
+                isfinite(feet.z) && (feet.x != 0.f || feet.z != 0.f)) {
+                *out = (FFVector3){ feet.x + sTrk[i].off.x,
+                                     feet.y + sTrk[i].off.y,
+                                     feet.z + sTrk[i].off.z };
+            } else {
+                *out = sTrk[i].lastHead;
+            }
+        }
+        if (age) *age = (float)(CFAbsoluteTimeGetCurrent() - sTrk[i].lastAt);
+        return YES;
+    }
+    return NO;
+}
+
+// #292 — VP FRESHNESS for the overlay's instant-clear decision. The
+// junk-hold window keeps _vpStale=NO for 0.60 s while _vpCur is the
+// PRE-SWAP matrix; "healthy" must mean ACCEPTED JUST NOW.
+- (BOOL)vpFresh292 {
+    if (!_vpOK || _vpStale || _vpGoodAt <= 0) return NO;
+    return (CFAbsoluteTimeGetCurrent() - _vpGoodAt) < 0.20f;
+}
+
+- (float)vpGoodAge292 {
+    if (_vpGoodAt <= 0) return 999.f;
+    float a = (float)(CFAbsoluteTimeGetCurrent() - _vpGoodAt);
+    return a < 0.f ? 0.f : a;
+}
+
 // ============================================================
 // #254 — FOREIGN-HEAD CREDIT RING. ffPosePos rejects an off-column
 // read ("latRej") even when the point IS a real head — just another
@@ -6065,7 +6143,38 @@ static int sPoseCreditN = 0, sPoseForeignN = 0;
             nMatch++;
             match = b;
         }
-        if (nMatch != 1 || !match) continue;
+        if (nMatch != 1 || !match) {
+            // #292 — ring-match fallback: a lagged pooled read belongs
+            // to a body whose CURRENT column it has already left (the
+            // 291 log: foreign=7386, credited=139 — movers/jumpers
+            // never matched the live column). ffTrkLateMatch accepts
+            // the point against the body's own feet HISTORY and plants
+            // it on the live feet; require a UNIQUE owner.
+            FFPlayer *rm292 = nil;
+            int nRm292 = 0;
+            float v3_292[3] = { f->head.x, f->head.y, f->head.z };
+            for (FFPlayer *b in players) {
+                if (!b.alive || b.isTeammate) continue;
+                FFHeadTrk *st292 = ffTrkFor(b.address);
+                if (!st292 || !st292->offOK) continue;
+                FFVector3 rh292;
+                FFVector3 bw292 = b.worldPos;   // struct property: copy out for the address
+                if (ffTrkLateMatch(st292, v3_292, &bw292, now, &rh292, NULL)) {
+                    nRm292++; rm292 = b;
+                }
+            }
+            if (nRm292 == 1 && rm292) {
+                FFVector3 rh292;
+                FFVector3 rw292 = rm292.worldPos;
+                if (ffTrkLateMatch(ffTrkFor(rm292.address), v3_292,
+                                   &rw292, now, &rh292, NULL)) {
+                    [self ffHeadObserve:rm292.address head:rh292
+                                    feet:rm292.worldPos pose:rm292.pose];
+                    sPoseCreditN++;
+                }
+            }
+            continue;
+        }
         [self ffHeadObserve:match.address head:f->head
                       feet:match.worldPos pose:match.pose];
         sPoseCreditN++;

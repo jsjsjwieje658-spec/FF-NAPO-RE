@@ -189,7 +189,8 @@ float FFPlayerChestHeight(FFPlayer *p);
 - (void)ffSetAimLock:(uint64_t)addr;
 - (uint64_t)ffAimLockAddr;
 - (BOOL)ffAimLockHead:(FFVector3 *)out ageS:(float *)ageS;
-- (BOOL)ffLastHeadFor:(uint64_t)addr head:(FFVector3 *)out ageS:(float *)age;   // #251 any-body dot
+- (BOOL)ffLastHeadFor:(uint64_t)addr head:(FFVector3 *)out ageS:(float *)age;
+- (BOOL)ffHeadDotFor:(uint64_t)addr feetNow:(FFVector3)feet head:(FFVector3 *)out ageS:(float *)age;   // #292 planted-on-feet measured head (box/dot)   // #251 any-body dot
 - (const char *)ffHeadSrcName;   // "meas" | "held" | "none"
 - (int)ffHeadTrackStat:(float *)freshPct outLagMs:(float *)lagMs;
 - (int)ffHeadTrackStatEnt:(uint64_t)ent freshPct:(float *)freshPct outLagMs:(float *)lagMs;   // #257 per-target
@@ -228,6 +229,8 @@ float FFPlayerChestHeight(FFPlayer *p);
 - (void)beginFrameVP;
 - (void)forceCameraReprobe;   // #275: frozen camera read → recalibrate camera + VP
 - (BOOL)vpOK;
+- (BOOL)vpFresh292;   // #292 matrix accepted <0.20 s ago (overlay instant-clear gate)
+- (float)vpGoodAge292;
 - (float)tanH;     // hip tan-half currently used by project()
 - (float)screenW;  // projection target size (aim focal fallback)
 - (float)screenH;

@@ -477,13 +477,13 @@ static BOOL FFESPRebuildFromHead(FFGameReader *reader, FFPlayer *p,
                 FFVector3 lh = {0.f, 0.f, 0.f};
                 float age = 999.f;
                 BOOL got = locked
-                    ? [reader ffAimLockHead:&lh ageS:&age]
-                    : [reader ffLastHeadFor:p.address head:&lh ageS:&age];
+                    ? [reader ffHeadDotFor:p.address feetNow:p.worldPos head:&lh ageS:&age]   // #292 locked too: same slot, planted on live feet
+                    : [reader ffHeadDotFor:p.address feetNow:p.worldPos head:&lh ageS:&age];
                 if (got && age < 15.0f) {   // #252: mirror rung 8's window
                     float hOff = lh.y - p.worldPos.y;   // measured, this body
                     float ldx = lh.x - p.worldPos.x, ldz = lh.z - p.worldPos.z;
                     float lLat = sqrtf(ldx * ldx + ldz * ldz);
-                    float lMax = (age < 3.0f) ? 0.75f : 0.60f;   // mover gate
+                    float lMax = 0.75f;   // #292 planted point: measured offset is column-bound by construction — no mover expiry
                     if (hOff > 0.25f && hOff < 2.10f && lLat < lMax) {
                         have = YES; hPt = lh;
                         meas = (age < 2.5f);   // solid fresh / hollow stale
@@ -812,8 +812,8 @@ CGPoint FFESPHipProject(FFGameReader *reader, FFVector3 w,
             // measured entries only; nothing fabricated.
             FFVector3 lh286 = {0.f, 0.f, 0.f};
             float la286 = 999.f;
-            BOOL haveHead286 = [reader ffLastHeadFor:p.address head:&lh286
-                                              ageS:&la286] && la286 < 1.2f &&
+            BOOL haveHead286 = [reader ffHeadDotFor:p.address feetNow:p.worldPos head:&lh286
+                                              ageS:&la286] && la286 < 2.5f &&   // #292 planted point tracks movers; matches dot solid window
                                isfinite(lh286.x) && isfinite(lh286.y) &&
                                isfinite(lh286.z);
             if (haveHead286) {
@@ -881,7 +881,16 @@ CGPoint FFESPHipProject(FFGameReader *reader, FFVector3 w,
             // sentinel is trusted only while the VP itself is HEALTHY;
             // during a stale window the sentinel may be garbage, so the
             // latch covers it instead (no blink during scope swaps).
-            BOOL vpHealthy286 = [reader vpOK] && ![reader vpIsStale];
+            // #292 — "healthy" now means the matrix was ACCEPTED within the
+            // last 0.20 s. The old vpOK&&!stale also covered the 0.60 s
+            // junk-HOLD window, where _vpCur is the PRE-SWAP matrix:
+            // every enemy sentinel'd behind it and the instant-clear
+            // path wiped all boxes (291: oob=13/14 grace=0 bursts next
+            // to boxes=5-7 = the flicker). During hold/frozen/stale
+            // windows the latch grace carries the boxes until the
+            // settled matrix lands; a LIVE matrix keeps the clean
+            // instant vanish untouched.
+            BOOL vpHealthy286 = [reader vpFresh292];
             BOOL hSent286 = (h.x <= -9990.f || h.y <= -9990.f);
             BOOL fSent286 = (f.x <= -9990.f || f.y <= -9990.f);
             BOOL projBad = !isfinite(h.x) || !isfinite(h.y) ||

@@ -59,8 +59,8 @@ static int sAppliedAttr = 0;       // group mask currently written into sAttr.ob
 static BOOL sAppliedRevive = NO;
 enum { G_SPEED = 1, G_FIRE = 2, G_MED = 4, G_NR = 8 };
 
-static char sStatus[512] = "feat291: idle";
-static char sDiag[512] = "feat291 diag: unresolved (IL2CPP class lookup pending)";
+static char sStatus[512] = "feat292: idle";
+static char sDiag[512] = "feat292 diag: unresolved (IL2CPP class lookup pending)";
 static CFAbsoluteTime sLastTick = 0;
 
 // ---- runtime-resolved field offsets (hardcoded fallback from FFOffsets.h)
@@ -79,6 +79,71 @@ static CFAbsoluteTime sResolveTry = 0;
 static char sNrList[256] = "unresolved";
 static struct { uint32_t off; char name[48]; } sNrTargets[FF_MAX_RECOIL];
 static int sNrTargetCount = 0;
+
+// #292 — the scatter scales are NOT floats in PlayerAttributes: the
+// dump proves BuffWeaponScatterScale @0x118 (+0x120/+0x128/+0x130) are
+// ODCGOPGCDFF *interface references*. The old discovery drove 4-byte
+// zeroes into the pointer low-half (snapshot sanity rejected them, so
+// recoil=NONE forever — and a lucky valid write would have corrupted
+// the pointer). The VALUE lives inside the referenced scale object:
+// LGHPMAKCEDJ holds one float @0x10; the accumulator impls
+// (JGANGHNCJEN / JHFGNHNJHLM : OFHFFOHOAFE<ulong>) hold a Dictionary
+// @0x10 and five floats @0x18..0x28 (cached value among them). Drive
+// THAT to zero; restore writes the exact snapshot raw bytes back.
+#define FF_NR_OBJS 4
+static uint32_t sOffNrRef[FF_NR_OBJS] = { 0x118, 0x120, 0x128, 0x130 }; // dump-verified; name-resolved in fff_resolveFields
+static const char *sNrRefName[FF_NR_OBJS] = {
+    "BuffWeaponScatterScale", "BuffEcaWeaponScatterScale",
+    "BuffEcaScatterNumScale", "BuffEcaScatterMaxScale" };
+typedef struct {
+    uint64_t obj;        // live scale object (0 = unresolved)
+    uint64_t klass;      // its Il2CppClass*
+    uint32_t off[6];     // candidate value-float offsets (dump layouts)
+    uint32_t raw[6];     // snapshot raw bytes (exact restore)
+    int      nOff;
+    BOOL     valid;
+} FFNrObjSnap;
+static FFNrObjSnap sNrObj[FF_NR_OBJS];
+static char sNrObjDiag[256] = "nrObj=unresolved";
+
+static BOOL fff_ptr(uint64_t p);            // forward (defined with the rd/wr helpers below)
+static BOOL fff_rdRaw(uint64_t a, uint32_t *v);
+static BOOL fff_rd64(uint64_t a, uint64_t *v) { return [[FFMemory shared] read:a to:v size:8]; }
+static int fff_nrValueOffs(const char *klassName, uint32_t *offs) {
+    if (klassName && strstr(klassName, "LGHPMAKCEDJ")) { offs[0] = 0x10; return 1; }
+    // accumulator (OFHFFOHOAFE<ulong>): cached-value floats @0x18..0x28
+    offs[0] = 0x18; offs[1] = 0x1C; offs[2] = 0x20; offs[3] = 0x24; offs[4] = 0x28;
+    return 5;
+}
+static void fff_snapshotNrObjs(uint64_t attr) {
+    memset(sNrObj, 0, sizeof(sNrObj));
+    char buf[256] = "nrObj=";
+    size_t used = strlen(buf);
+    for (int i = 0; i < FF_NR_OBJS; i++) {
+        uint64_t obj = 0;
+        if (!fff_rd64(attr + sOffNrRef[i], &obj) || !fff_ptr(obj)) continue;
+        FFNrObjSnap *s = &sNrObj[i];
+        s->obj = obj;
+        uint64_t klass = 0;
+        [[FFMemory shared] read:obj to:&klass size:8];
+        s->klass = klass;
+        const char *kn = (klass && p_il2cpp_class_get_name)
+            ? p_il2cpp_class_get_name((void *)(uintptr_t)klass) : NULL;
+        s->nOff = fff_nrValueOffs(kn, s->off);
+        s->valid = YES;
+        for (int j = 0; j < s->nOff; j++) {
+            uint32_t raw = 0;
+            if (fff_rdRaw(obj + s->off[j], &raw)) s->raw[j] = raw;
+            else s->valid = NO;
+        }
+        float v0 = 0.f; memcpy(&v0, &s->raw[0], 4);
+        if (used < sizeof(buf) - 40)
+            used += (size_t)snprintf(buf + used, sizeof(buf) - used, "%s:%s=%.3f",
+                                     i ? " " : "", kn ? kn : "?", (double)v0);
+        if (used >= sizeof(buf) - 40) break;
+    }
+    snprintf(sNrObjDiag, sizeof(sNrObjDiag), "%s", buf);
+}
 
 static BOOL fff_ptr(uint64_t p) { return (p > 0x100000000ULL && p < 0x800000000ULL); }
 static BOOL fff_saneF(float v, float lo, float hi) {
@@ -245,16 +310,25 @@ static void fff_resolveFields(void) {
     }
 
     fff_discoverRecoil(attrKlass);
+    // #292 — those *Scale fields are interface references (pointers):
+    // never 4-byte targets. The probe list stays for the diag; the
+    // drive targets are zeroed and No Recoil drives the referenced
+    // scale OBJECTS instead (fff_snapshotNrObjs / fff_applyRecoil).
+    sNrTargetCount = 0;
+    for (int i = 0; i < FF_NR_OBJS; i++) {
+        uint32_t o = FFGetFieldOffset(attrKlass, sNrRefName[i]);
+        if (o) sOffNrRef[i] = o;
+    }
     fff_scanRecoilClasses();   // #289
     snprintf(sDiag, sizeof(sDiag),
-             "feat291 diag: run=0x%X(%s) reload=0x%X(%s) shootNR=0x%X(%s) "
+             "feat292 diag: run=0x%X(%s) reload=0x%X(%s) shootNR=0x%X(%s) "
              "consume=0x%X heal=0x%X(%s) playerSpeed=0x%X(%s) "
-             "ratio=0x%X(%s) trapMS=0x%X(%s) | recoilFields=[%s] recoilTargets=%d",
+             "ratio=0x%X(%s) trapMS=0x%X(%s) | recoilFields=[%s] nrRefs=0x%X/0x%X/0x%X/0x%X",
              sOffRun, srcRun ? "name" : "hard", sOffReload, srcRel ? "name" : "hard",
              sOffShoot, srcShoot ? "name" : "hard", sOffConsume, sOffHeal,
              srcHeal ? "name" : "hard", sOffPlayerSpeed, srcSpd ? "name" : "hard",
              sOffRatio, srcRatio ? "name" : "hard", sOffTrap, srcTrap ? "name" : "hard",
-             sNrList, sNrTargetCount);
+             sNrList, sOffNrRef[0], sOffNrRef[1], sOffNrRef[2], sOffNrRef[3]);
     { size_t u_ = strlen(sDiag); snprintf(sDiag + u_, sizeof(sDiag) - u_, " | recoilClasses=[%s]", sNrClassList); }   // #289
     sResolved = YES;
 }
@@ -297,6 +371,7 @@ static void fff_snapshotAttr(uint64_t attr, uint64_t player) {
             }
         }
     }
+    fff_snapshotNrObjs(attr);   // #292 scale objects (No Recoil drive targets)
 }
 
 static void fff_snapshotRevive(uint64_t gms) {
@@ -329,9 +404,14 @@ static void fff_restoreMed(void) {
     if (sAttr.boolsOK)   fff_wrB(sAttr.obj + sOffHeal, sAttr.infiniteHealer);
 }
 static void fff_restoreRecoil(void) {
-    for (int i = 0; i < sAttr.recoilCount; i++)
-        if (sAttr.recoil[i].valid)
-            fff_wrRaw(sAttr.obj + sAttr.recoil[i].off, sAttr.recoil[i].raw);
+    // #292 — restore the scale OBJECTS' value floats (exact raw bytes);
+    // the Attr ref fields themselves were never touched.
+    for (int i = 0; i < FF_NR_OBJS; i++) {
+        FFNrObjSnap *s = &sNrObj[i];
+        if (!s->valid || !fff_ptr(s->obj)) continue;
+        for (int j = 0; j < s->nOff; j++)
+            fff_wrRaw(s->obj + s->off[j], s->raw[j]);
+    }
 }
 static void fff_restoreRevive(void) {
     if (!sRev.valid) return;
@@ -386,10 +466,18 @@ static int fff_applyMed(void) {
     return fff_wrB(sAttr.obj + sOffHeal, 1) ? 32 : 0;
 }
 static int fff_applyRecoil(void) {
+    // #292 — zero the scatter-scale VALUE inside each referenced scale
+    // object (see sNrObj). GetScatterRate multiplies the weapon base
+    // scatter by these scales, so scale 0 = spread 0. Rewritten every
+    // tick: a buff recompute (weapon swap / firing) re-accumulates the
+    // cached value; the tick zero is what holds it down.
     int bits = 0;
-    for (int i = 0; i < sAttr.recoilCount; i++)
-        if (sAttr.recoil[i].valid && fff_wrRaw(sAttr.obj + sAttr.recoil[i].off, 0))
-            bits |= 256;
+    for (int i = 0; i < FF_NR_OBJS; i++) {
+        FFNrObjSnap *s = &sNrObj[i];
+        if (!s->valid || !fff_ptr(s->obj)) continue;
+        for (int j = 0; j < s->nOff; j++)
+            if (fff_wrRaw(s->obj + s->off[j], 0)) bits |= 256;
+    }
     return bits;
 }
 static int fff_applyRevive(void) {
@@ -450,7 +538,7 @@ void FFFeaturesReset(void) {
     sAppliedAttr = 0;
     sAppliedRevive = NO;
     sLastTick = 0;
-    snprintf(sStatus, sizeof(sStatus), "feat291: reset (match change)");
+    snprintf(sStatus, sizeof(sStatus), "feat292: reset (match change)");
 }
 
 void FFFeaturesRestoreAll(void) {
@@ -514,15 +602,16 @@ void FFFeaturesTick(uint64_t localPlayer, uint64_t matchGame,
     if (cfg->speedX2 && sAttr.valid)    { bits |= fff_applySpeed(mult); sAppliedAttr |= G_SPEED; }
     if (cfg->fastFire && sAttr.valid)   { bits |= fff_applyFire();      sAppliedAttr |= G_FIRE; }
     if (cfg->fastMedkit && sAttr.valid) { bits |= fff_applyMed();       sAppliedAttr |= G_MED; }
+    if (cfg->noRecoil && sAttr.valid && !sNrObj[0].valid) fff_snapshotNrObjs(attr);   // #292 snapshot may predate the buff object existing
     if (cfg->noRecoil && sAttr.valid)   { bits |= fff_applyRecoil();    sAppliedAttr |= G_NR; }
     if (cfg->fastRevive && sRev.valid)  { bits |= fff_applyRevive();    sAppliedRevive = YES; }
 
     // ---- status (orig->want proves the semantics on the device log)
-    const char *nrName = sNrTargetCount ? sNrTargets[0].name : "NONE";
+    const char *nrName = (bits & 256) ? "ON" : "NONE";   // #292 was targets[0] name — NONE forever (pointer fields)
     snprintf(sStatus, sizeof(sStatus),
-             "feat291 spd=%d fire=%d med=%d rev=%d nr=%d bits=0x%X "
+             "feat292 spd=%d fire=%d med=%d rev=%d nr=%d bits=0x%X "
              "attr=0x%llX gms=0x%llX | runOrig=%.2f relOrig=%.2f->%.1f "
-             "spdOrig=%.1f ratioOrig=%.2f->%.2f trapOrig=%d->%d recoil=%s",
+             "spdOrig=%.1f ratioOrig=%.2f->%.2f trapOrig=%d->%d recoil=%s %s",
              cfg->speedX2 && sAttr.valid ? 1 : 0,
              cfg->fastFire && sAttr.valid ? 1 : 0,
              cfg->fastMedkit && sAttr.valid ? 1 : 0,
@@ -535,7 +624,7 @@ void FFFeaturesTick(uint64_t localPlayer, uint64_t matchGame,
              sAttr.speedOK ? sAttr.playerSpeed : -1.f,
              sRev.ratioOK ? sRev.ratio : -1.f, fff_wantRatio(),
              sRev.trapOK ? sRev.trapMs : -1, fff_wantTrap(),
-             nrName);
+             nrName, sNrObjDiag);
 }
 
 NSString *FFFeaturesStatus(void) {
